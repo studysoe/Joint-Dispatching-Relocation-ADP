@@ -1,202 +1,113 @@
-# Joint Dispatching and Relocation with ADP
+# Joint Dispatching and Relocation with Approximate Dynamic Programming
 
-This repository contains the implementation for the paper:
+Core implementation for:
 
 **Approximate Dynamic Programming for Joint Dispatching and Relocation in Heterogeneous Ride-Hailing Systems**
 
----
+This repository provides clean, self-contained implementations of the three core methods studied in the paper, driven by a unified JSON data/configuration interface so that researchers can directly plug in their own network and demand datasets:
 
-## 📌 Overview
-
-This project studies the joint dispatching and relocation problem in ride-hailing systems with heterogeneous vehicles. We propose an Approximate Dynamic Programming (ADP) framework under a Non-Homogeneous Poisson Process (NHPP) demand model and compare it with a Fluid Approximation baseline under a Homogeneous Poisson Process (HPP).
-
-The repository includes:
-
-* Implementation of the proposed **ADP-NHPP** method
-* Implementation of the **FA-HPP** baseline
-* Training and testing pipelines
-* well-trained neural network
-* Data processing and visualization scripts
+- **`ADP-NHPP`** (`methods/adp_nhpp.py`): Proposed unified post-decision-state Approximate Dynamic Programming under a Non-Homogeneous Poisson Process (NHPP) demand model, continuous-time exponential discounting, bounded-rationality passenger choice, in-transit remaining travel-time encoding, Smooth L1 loss, and Adam with gradient-norm clipping.
+- **`ADP-HPP`** (`methods/adp_hpp.py`): Homogeneous Poisson Process (HPP) ADP benchmark sharing the exact same SMDP environment, value network, and training procedure with matched constant arrival rates.
+- **`FA-HPP`** (`methods/fa_hpp.py`): Fluid Approximation HPP benchmark solved via SciPy's HiGHS linear programming solver (no commercial solver license required), outputting stationary dispatching probabilities ($\delta_{ij}$) and relocation matrices ($\phi^E, \phi^P$).
 
 ---
 
-## ⚙️ Installation
+## Installation
 
-All dependencies are specified in `pyproject.toml`.
-
-We recommend using **uv** for environment setup:
-
-```bash
-uv sync
-```
-
-Alternatively, you may install dependencies manually using:
+Python 3.10+ with `numpy`, `scipy`, and `torch` (CPU or CUDA):
 
 ```bash
 pip install -r requirements.txt
 ```
 
+Or using `uv`:
+
+```bash
+uv sync
+```
+
 ---
 
-## 📁 Repository Structure
+## Repository Structure
 
-```
+```text
 .
-├── adp_nhpp/                     # ADP-NHPP implementation
-│   ├── train_*.py               # Training scripts
-│   ├── test_*.py                # Testing scripts
-│
-├── fluid_approximation_hpp/     # FA-HPP baseline implementation
-│   ├── train_*.py
-│   ├── test_*.py
-│
-├── data/                        # Dataset and preprocessing scripts
-├── figure/                      # Plotting scripts
-│
-├── *.pth                        # Trained models and checkpoints
-├── pyproject.toml               # Dependency configuration
+├── configs/
+│   ├── sample_instance.json          # Sample 9-zone NHPP instance (Manhattan evening peak)
+│   └── custom_example_3zones.json    # Minimal 3-zone custom dataset template (constant rates)
+├── methods/
+│   ├── config_loader.py              # Unified JSON dataset & hyperparameter loader
+│   ├── adp_nhpp.py                   # Proposed ADP-NHPP method (Algorithm 1)
+│   ├── _cuda_runtime.py              # Shared-encoding CUDA runtime for ADP
+│   ├── adp_hpp.py                    # ADP-HPP benchmark
+│   └── fa_hpp.py                     # FA-HPP fluid approximation LP benchmark
+├── pyproject.toml
+├── requirements.txt
+├── LICENSE
 └── README.md
 ```
 
 ---
 
-## 🚀 Methods
+## Quick Start
 
-### 1. ADP-NHPP (Proposed Method)
+Run any of the three methods from the repository root using `--config`:
 
-* Located in: `adp_nhpp/`
-* Based on Approximate Dynamic Programming with neural network value function approximation
-* Demand modeled using Non-Homogeneous Poisson Process (NHPP)
-* Includes:
-
-  * Training scripts
-  * Testing scripts
-
----
-
-### 2. FA-HPP (Baseline)
-
-* Located in: `fluid_approximation_hpp/`
-* Fluid approximation under Homogeneous Poisson Process (HPP)
-* Used as a benchmark for comparison
-
----
-
-## 🧠 Pretrained Models
-
-The repository provides pretrained neural networks for **ADP-NHPP testing**.
-
-### Morning Period (6–8)
-
-#### Different service ratios (α)
-
-* `adp_6_8_model_alpha0.6_20260327_174817.pth`
-* `adp_6_8_model_alpha0.7_20260327_190328.pth`
-* `adp_6_8_model_alpha0.8_20260327_201554.pth`
-* `adp_6_8_model_alpha0.9_20260327_212641.pth`
-
-#### Different fleet sizes (N)
-
-* `adp_6_8_model_N50_20260327_155831.pth`
-* `adp_6_8_model_N150_20260327_185808.pth`
-* `adp_6_8_model_N200_20260327_210825.pth`
-* `adp_6_8_model_N250_20260327_232519.pth`
-* `adp_6_8_model_N300_20260328_013412.pth`
-
----
-
-### Evening Period (17–19)
-
-#### Different fleet sizes (N)
-
-* `adp_17_19_model_N250_20260326_225629.pth`
-* `adp_17_19_model_N300_20260327_001919.pth`
-* `adp_17_19_model_N350_20260327_014900.pth`
-* `adp_17_19_model_N400_20260327_032508.pth`
-* `adp_17_19_model_N450_20260327_050537.pth`
-* `adp_17_19_model_N500_20260327_065043.pth`
-
-#### Different service ratios
-
-* `adp_17_19_model_ratio_0_6_20260327_182112.pth`
-* `adp_17_19_model_ratio_0_7_20260327_204230.pth`
-* `adp_17_19_model_ratio_0_8_20260327_225158.pth`
-* `adp_17_19_model_ratio_0_9_20260328_004957.pth`
-
----
-
-## 💾 Training Checkpoints
-
-Intermediate checkpoints saved during training:
-
-* `checkpoint_ep10.pth`
-* `checkpoint_ep20.pth`
-* ...
-* `checkpoint_ep100.pth`
-
-These can be used for:
-
-* Resuming training
-* Monitoring convergence behavior
-
----
-
-## 📊 Data
-
-The `data/` directory contains:
-
-* Raw datasets used in the study
-* Data preprocessing scripts
-
----
-
-## 📈 Visualization
-
-The `figure/` directory includes scripts for:
-
-* Generating plots in the paper
-* Performance comparison visualization
-
----
-
-## 🧪 Usage
-
-### Train ADP-NHPP
+### 1. Proposed Method: ADP-NHPP
 
 ```bash
-python adp_nhpp/train_*.py
+python -m methods.adp_nhpp --config configs/sample_instance.json --output-dir outputs/adp_nhpp
 ```
 
-### Test ADP-NHPP
+### 2. Benchmark 1: ADP-HPP
 
 ```bash
-python adp_nhpp/test_*.py
+python -m methods.adp_hpp --config configs/sample_instance.json --output-dir outputs/adp_hpp
 ```
 
-### Run FA-HPP baseline
+### 3. Benchmark 2: FA-HPP
 
 ```bash
-python fluid_approximation_hpp/test_*.py
+python -m methods.fa_hpp --config configs/sample_instance.json --output-dir outputs/fa_hpp
 ```
 
+Quick smoke test on a custom small instance or shortened horizon:
+
+```bash
+python -m methods.adp_nhpp --config configs/custom_example_3zones.json --episodes 2 --device cpu
+python -m methods.adp_hpp --config configs/custom_example_3zones.json --episodes 2 --device cpu
+python -m methods.fa_hpp --config configs/custom_example_3zones.json
+```
+
+Common CLI options for `adp_nhpp` and `adp_hpp`:
+- `--config <path>`: Path to your instance JSON file.
+- `--output-dir <dir>`: Output directory for `episode_metrics.csv`, `run_metadata.json`, and trained `.pth` checkpoints.
+- `--episodes <int>`: Override `training.num_episodes`.
+- `--horizon <float>`: Override `horizon_seconds`.
+- `--device auto|cpu|cuda`: Select compute device (defaults to `auto`).
+- `--seed <int>`: Random seed (default `42`).
+- `--no-save`: Skip writing `.pth` checkpoint files.
+
 ---
 
-## 📌 Notes
+## Using Your Own Dataset (JSON Interface)
 
-* Large files such as logs and `wandb/` outputs are excluded via `.gitignore`
-* Pretrained models are provided for reproducibility
-* Experiments cover both **morning peak (6–8)** and **evening peak (17–19)** scenarios
+Replace `configs/sample_instance.json` with your own JSON file following the schema in `configs/custom_example_3zones.json`:
+
+| Field | Description |
+| :--- | :--- |
+| `n_nodes` | Number of spatial zones $|\mathcal{I}|$. |
+| `zone_ids` | Optional list of zone identifiers (length `n_nodes`). |
+| `horizon_seconds` | Operational horizon $T$ in seconds (e.g., `7200.0` for 2 hours). |
+| `fleet` | `express_num` and `premium_num` vehicle counts. |
+| `travel_time_minutes` | $n \times n$ matrix of mean OD travel times in minutes (strictly positive). |
+| `demand` | Supports two modes:<br>• `"mode": "nhpp_polynomial"` with `polynomial_od_entries` (`origin`, `destination`, `coeffs` $[a_0, a_1, a_2, a_3]$ for $\lambda_{ij}(t)=\sum_{k=0}^{3} a_k t^k$, optional `lambda_max`);<br>• `"mode": "constant_matrix"` with an $n \times n$ matrix `arrival_rates_per_second`. |
+| `pricing` | Base fares, per-km rates, average speed (km/h), and `relocation_cost_factor`. |
+| `passenger_choice` | Bounded-rationality utility parameters (`behavioral_epsilon`, `log_theta_mean`, `log_theta_sd`, `quality_express`, `quality_premium`). |
+| `training` | Learning rate $\eta$, continuous-time discount rate $\beta$ (`beta_per_second`), Smooth L1 threshold $\xi$ (`smooth_l1_beta`), gradient-norm clip (`grad_clip_norm`), network `hidden_dims`, exploration schedule, replay buffer size, mini-batch size, and target soft-update parameters. |
 
 ---
 
-## 📜 License
+## License
 
-This project is intended for academic research purposes.
-
-If you use this code, please cite the corresponding paper.
-
----
-
-## ✉️ Contact
-
-For questions or collaborations, please open an issue on GitHub.
+This project is licensed under the terms of the [LICENSE](LICENSE) file.

@@ -1,3 +1,13 @@
+"""按实际秒数折现的平台利润 ADP；原训练脚本保留在 train_adp_nhpp.py。
+
+gamma_n = exp(-beta_per_second * (t_next - t_current)).
+默认每分钟保留 0.99 权重，仅为可调整的示例参数。beta_per_second=0 为未折现利润。
+收入在派单时确认，调位成本在调位开始时确认（沿用原模型的利润确认口径）。
+区间自动派单利润逐笔折现到当前决策时刻，终止转移不自举。
+乘客按 OD 效用分类：c=gamma+beta，行为容忍阈值 epsilon=4；
+ln(theta)~N(-1.7,0.6^2)，服务质量为快车60、专车100。
+"""
+
 # ========== 第一部分：核心数据结构 ==========
 
 import heapq
@@ -9,6 +19,60 @@ from enum import Enum
 import numpy as np
 from collections import deque, defaultdict  # 添加defaultdict
 import logging  # 添加日志模块
+import csv
+import json
+from pathlib import Path
+import importlib.util
+import sys
+
+
+DEFAULT_BETA_PER_SECOND = -math.log(0.99) / 60.0
+DEFAULT_BEHAVIORAL_EPSILON = 4.0
+
+
+def _validate_beta(beta_per_second: float) -> float:
+    beta = float(beta_per_second)
+    if not math.isfinite(beta) or beta < 0.0:
+        raise ValueError("beta_per_second 必须为有限非负数，单位为每秒")
+    return beta
+
+
+def time_discount(beta_per_second: float, elapsed_seconds: float) -> float:
+    """将未来 elapsed_seconds 秒的利润折现到当前时刻；零间隔折扣为 1。"""
+    beta = _validate_beta(beta_per_second)
+    elapsed = float(elapsed_seconds)
+    if not math.isfinite(elapsed) or elapsed < 0.0:
+        raise ValueError("elapsed_seconds 必须为有限非负秒数")
+    return math.exp(-beta * elapsed)
+
+
+def discount_metadata(beta_per_second: float) -> Dict[str, Any]:
+    return {
+        'discount_mode': 'continuous_time_exponential',
+        'beta_per_second': beta_per_second,
+        'discount_time_unit': 'seconds',
+        'gamma_per_minute': time_discount(beta_per_second, 60.0),
+        'discount_formula': 'exp(-beta_per_second * elapsed_seconds)',
+        'profit_recognition': 'dispatch_revenue_at_dispatch; relocation_cost_at_start',
+        'transition_reward_basis': 'profit_events_discounted_to_current_decision_time',
+        'discounted_profit_basis': 'profit_events_discounted_to_episode_start',
+    }
+
+
+def _vehicle_runtime():
+    """Load the sibling runtime for both direct execution and file-based imports."""
+    name = '_adp_nhpp_vehicle_time_discount_runtime'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).parent / '_cuda_runtime.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
 
 # ========== 1. 枚举类型定义 ==========
 
@@ -96,6 +160,7 @@ class PreDecisionState:
     state_type: DecisionType     # 决策类型
     passenger_info: Optional[Tuple[int, int]] = None  # 乘客信息：(起点, 终点)，仅用于派单决策
     vehicle_completion_info: Optional[Tuple[int, str]] = None  # 车辆完成信息：(区域, 车辆类型)，仅用于重新平衡决策
+    passenger_travel_time_seconds: Optional[float] = None  # 当前订单的已知载客用时
     
     def get_state_vector(self, network) -> np.ndarray:
         """获取决策前状态向量 S_t，完全按照论文4.1节编码"""
@@ -141,32 +206,161 @@ class PreDecisionState:
             info += f", VehicleCompletion: Zone={zone}, Type={v_type}"
         return info
 
-@dataclass  
+@dataclass(frozen=True)
+class PostStateFeatureSpec:
+    """后状态编码：数量 + 剩余仿真秒数 + 按目的地区域组织的逐车三列数据。
+
+    沿用本脚本的观测假设：候选用时在动作选择前可见，选中样本用于真实排程。
+    每辆在途车保留车型、载客/调位状态和剩余到达秒数；网络内部学习集合编码。
+    """
+    n_nodes: int
+    horizon_seconds: float
+    window_start_minutes: float = 1020.0  # 需求窗口起点；倒计时特征不使用日内时刻
+    version: str = field(default="adp_per_vehicle_eta_v3", init=False)
+
+    def __post_init__(self):
+        if self.n_nodes <= 0:
+            raise ValueError("区域数必须为正")
+        if not math.isfinite(self.horizon_seconds) or self.horizon_seconds <= 0:
+            raise ValueError("运营时域必须是有限正数")
+        if not math.isfinite(self.window_start_minutes):
+            raise ValueError("运营窗口起点必须是有限数")
+
+    vehicle_embedding_dim: int = 16
+
+    @property
+    def vehicle_count_dim(self) -> int:
+        return 2 * self.n_nodes + 4 * self.n_nodes ** 2
+
+    @property
+    def input_dim(self) -> int:
+        return self.vehicle_count_dim + 1 + self.n_nodes * self.vehicle_embedding_dim
+
+    def clock_features(self, current_time: float) -> np.ndarray:
+        remaining_seconds = max(0.0, self.horizon_seconds - current_time)
+        return np.array([remaining_seconds], dtype=np.float32)
+
+    def metadata(self) -> Dict[str, Any]:
+        return {
+            "version": self.version,
+            "n_nodes": self.n_nodes,
+            "input_dim": self.input_dim,
+            "vehicle_count_dim": self.vehicle_count_dim,
+            "horizon_seconds": self.horizon_seconds,
+            "window_start_minutes": self.window_start_minutes,
+            "clock_order": ["remaining_horizon_seconds"],
+            "clock_unit": "seconds",
+            "in_transit_row_order": ["vehicle_type", "trip_mode", "remaining_arrival_seconds"],
+            "vehicle_type_encoding": {"E": 0, "P": 1},
+            "trip_mode_encoding": {"occupied": 0, "relocating": 1},
+            "in_transit_grouping": "destination_region",
+            "in_transit_length": "variable_no_padding_no_truncation",
+            "vehicle_embedding_dim": self.vehicle_embedding_dim,
+            "vehicle_encoder": "shared_mlp_3_32_embedding_then_sum_by_destination",
+            "remaining_time_unit": "seconds_in_state_divided_by_horizon_in_batch",
+            "duration_information": "sampled_before_choice_and_known_until_completion",
+            "normalization": "LayerNorm_counts_only_then_concat_remaining_seconds_and_vehicle_set_encoding",
+        }
+
+
+@dataclass(frozen=True)
 class PostDecisionState:
-    """决策后状态 S_t^a - 只包含车辆分布"""
-    vehicle_distribution_vector: np.ndarray  # 车辆分布向量
-    
+    """动作后不可变快照；每个目的地区域保存任意数量的三列在途车辆记录。"""
+    vehicle_distribution_vector: np.ndarray
+    clock_features: np.ndarray
+    in_transit_by_destination: Tuple[np.ndarray, ...]
+    horizon_seconds: float
+
+    def __post_init__(self):
+        n_nodes = len(self.in_transit_by_destination)
+        expected_counts = 2 * n_nodes + 4 * n_nodes ** 2
+        if n_nodes < 1 or not math.isfinite(self.horizon_seconds) or self.horizon_seconds <= 0:
+            raise ValueError("逐车状态必须具有有效区域数和仿真时域")
+        for name, shape in (("vehicle_distribution_vector", (expected_counts,)), ("clock_features", (1,))):
+            values = np.array(getattr(self, name), dtype=np.float32, copy=True)
+            if values.shape != shape or not np.all(np.isfinite(values)):
+                raise ValueError(f"{name} 的形状或数值无效")
+            values.setflags(write=False)
+            object.__setattr__(self, name, values)
+        groups = []
+        for records in self.in_transit_by_destination:
+            records = np.asarray(records, dtype=np.float32)
+            if records.ndim != 2 or records.shape[1] != 3:
+                raise ValueError("每辆在途车必须为三列：[车型、载客/调位、剩余到达秒数]")
+            groups.append(records)
+        # Concatenation owns the snapshot. Validate its rows once instead of making
+        # and checking nine temporary copies; no input vehicle is dropped or shared.
+        vehicle_rows = np.concatenate(groups, axis=0)
+        categories = vehicle_rows[:, :2]
+        if (not np.all(np.isfinite(vehicle_rows)) or np.any(vehicle_rows[:, 2] < 0)
+                or np.any((categories != 0) & (categories != 1))):
+            raise ValueError("在途车辆的类别或剩余时间无效")
+        vehicle_rows.setflags(write=False)
+        offset = 0
+        views = []
+        for records in groups:
+            view = vehicle_rows[offset:offset + len(records)]
+            view.setflags(write=False)
+            views.append(view)
+            offset += len(records)
+        object.__setattr__(self, "in_transit_by_destination", tuple(views))
+        object.__setattr__(self, "_vehicle_rows", vehicle_rows)
+
+    @property
+    def n_in_transit(self) -> int:
+        return len(self._vehicle_rows)
+
+    @property
+    def in_transit_vehicle_features(self) -> np.ndarray:
+        """按目的地区域顺序连接的 N×3 原始数据；剩余用时单位为秒。"""
+        return np.concatenate(self.in_transit_by_destination, axis=0)
+
+    def copy(self):
+        return PostDecisionState(self.vehicle_distribution_vector, self.clock_features,
+                                 self.in_transit_by_destination, self.horizon_seconds)
+
+    def _copy_validated(self):
+        """Clone an already validated immutable replay snapshot without revalidating its rows."""
+        if (self.vehicle_distribution_vector.flags.writeable or self.clock_features.flags.writeable
+                or self._vehicle_rows.flags.writeable):
+            return self.copy()  # External writable/deep-copied arrays retain full validation.
+        result = object.__new__(PostDecisionState)
+        for name in ('vehicle_distribution_vector', 'clock_features', '_vehicle_rows'):
+            values = getattr(self, name).copy()
+            values.setflags(write=False)
+            object.__setattr__(result, name, values)
+        offset, groups = 0, []
+        for records in self.in_transit_by_destination:
+            groups.append(result._vehicle_rows[offset:offset+len(records)])
+            offset += len(records)
+        object.__setattr__(result, 'in_transit_by_destination', tuple(groups))
+        object.__setattr__(result, 'horizon_seconds', self.horizon_seconds)
+        return result
+
     def get_state_vector(self) -> np.ndarray:
-        """获取决策后状态向量（用于神经网络V_θ输入）"""
-        # S_t^a 就是车辆分布向量本身
-        return self.vehicle_distribution_vector
-    
+        """可变长核查序列：数量、倒计时、各目的地车辆数、所有逐车三列。
+
+        此序列用于检查和导出；价值网络通过 PostStateBatch 接收结构化快照。
+        """
+        sizes = np.array([len(records) for records in self.in_transit_by_destination], dtype=np.float32)
+        return np.concatenate((self.vehicle_distribution_vector, self.clock_features, sizes,
+                               self.in_transit_vehicle_features.reshape(-1)))
+
     def __str__(self) -> str:
-        return f"PostDecisionState: Vector shape={self.vehicle_distribution_vector.shape}"
+        return f"PostDecisionState: in_transit={self.n_in_transit}, row_features=3"
 
 # ========== 4. 收益计算器类 ==========
 
 class RevenueCalculator:
     """收益计算器类"""
     
-    def __init__(self):
-        # 定价参数（基于滴滴2023年定价）
-        self.express_base_fare = 10.0  # 快车基础费（元）
-        self.premium_base_fare = 15.0  # 专车基础费（元）
-        self.express_rate_per_km = 2.40  # 快车每公里费率（元/公里）
-        self.premium_rate_per_km = 3.60  # 专车每公里费率（元/公里）
-        self.average_speed = 25.0  # 平均速度（公里/小时）
-        self.relocation_cost_factor = 0.2  # 重新平衡成本系数
+    def __init__(self, pricing_config=None):
+        self.express_base_fare = float(getattr(pricing_config, 'express_base_fare', 10.0))
+        self.premium_base_fare = float(getattr(pricing_config, 'premium_base_fare', 15.0))
+        self.express_rate_per_km = float(getattr(pricing_config, 'express_rate_per_km', 2.40))
+        self.premium_rate_per_km = float(getattr(pricing_config, 'premium_rate_per_km', 3.60))
+        self.average_speed = float(getattr(pricing_config, 'average_speed_kmh', 25.0))
+        self.relocation_cost_factor = float(getattr(pricing_config, 'relocation_cost_factor', 0.2))
         
         # 添加日志记录器
         self.logger = logging.getLogger('environment')
@@ -260,9 +454,87 @@ class RevenueCalculator:
         return cost
 
 
+class UtilityPassengerChoice:
+    """按训练期 OD 平均票价比较效用；不读取未来实际行程时间。"""
+
+    def __init__(self, travel_matrix: np.ndarray, revenue_calculator: RevenueCalculator,
+                 behavioral_epsilon: float = DEFAULT_BEHAVIORAL_EPSILON,
+                 passenger_choice_config=None):
+        self.travel_matrix = np.array(travel_matrix, dtype=float, copy=True)
+        if (self.travel_matrix.ndim != 2
+                or self.travel_matrix.shape[0] != self.travel_matrix.shape[1]
+                or not np.isfinite(self.travel_matrix).all()
+                or (self.travel_matrix <= 0).any()):
+            raise ValueError("travel_matrix must be a finite strictly positive square matrix (minutes)")
+        self.behavioral_epsilon = float(
+            getattr(passenger_choice_config, 'behavioral_epsilon', behavioral_epsilon)
+            if passenger_choice_config is not None else behavioral_epsilon
+        )
+        if not math.isfinite(self.behavioral_epsilon) or self.behavioral_epsilon < 0:
+            raise ValueError("behavioral_epsilon must be finite and nonnegative")
+        self.log_theta_mean = float(getattr(passenger_choice_config, 'log_theta_mean', -1.7))
+        self.log_theta_sd = float(getattr(passenger_choice_config, 'log_theta_sd', 0.6))
+        self.quality_express = float(getattr(passenger_choice_config, 'quality_express', 60.0))
+        self.quality_premium = float(getattr(passenger_choice_config, 'quality_premium', 100.0))
+        self.revenue_calculator = revenue_calculator
+        self.refresh_fares()
+
+    def refresh_fares(self):
+        """gamma 是派单收益；calculate_relocation_cost 返回负 beta。"""
+        self.express_fares = np.empty_like(self.travel_matrix)
+        self.premium_fares = np.empty_like(self.travel_matrix)
+        calc = self.revenue_calculator
+        for i, j in np.ndindex(self.travel_matrix.shape):
+            seconds = float(self.travel_matrix[i, j]) * 60.0
+            for kind, target in (("E", self.express_fares), ("P", self.premium_fares)):
+                gamma = calc.calculate_trip_revenue(i, j, kind, seconds)
+                beta = -calc.calculate_relocation_cost(i, j, kind, seconds)
+                target[i, j] = gamma + beta  # 区域内 beta=0，与原定价代码一致。
+        if (not np.isfinite(self.express_fares).all()
+                or not np.isfinite(self.premium_fares).all()
+                or (self.express_fares < 0).any()
+                or (self.premium_fares < self.express_fares).any()):
+            raise ValueError("效用分类票价必须满足 0 <= c_E <= c_P")
+
+    def classify_preferences(self, origins, destinations, theta) -> np.ndarray:
+        """返回 E=0、D=1、P=2；等于正负阈值时属于双兼容乘客。"""
+        origins, destinations, theta = np.broadcast_arrays(
+            np.asarray(origins, dtype=int), np.asarray(destinations, dtype=int),
+            np.asarray(theta, dtype=float))
+        if not np.isfinite(theta).all() or (theta <= 0).any():
+            raise ValueError("乘客偏好 theta 必须为有限正数")
+        quality_gap = self.quality_premium - self.quality_express
+        fare_gap = self.premium_fares[origins, destinations] - self.express_fares[origins, destinations]
+        utility_difference = quality_gap * theta - fare_gap  # U_P - U_E
+        return np.where(utility_difference < -self.behavioral_epsilon, 0,
+                        np.where(utility_difference > self.behavioral_epsilon, 2, 1)).astype(np.int8)
+
+    def sample_types(self, origins, destinations) -> np.ndarray:
+        self.refresh_fares()
+        theta = np.random.lognormal(self.log_theta_mean, self.log_theta_sd, size=len(origins))
+        return self.classify_preferences(origins, destinations, theta)
+
+    def metadata(self) -> Dict[str, Any]:
+        calc = self.revenue_calculator
+        return {
+            'model': 'od_utility_lognormal_v1',
+            'behavioral_epsilon': self.behavioral_epsilon,
+            'log_theta_mean': self.log_theta_mean, 'log_theta_sd': self.log_theta_sd,
+            'quality_express': self.quality_express, 'quality_premium': self.quality_premium,
+            'fare_definition': 'c=gamma+beta; beta_ii=0',
+            'fare_basis': 'ex_ante_training_OD_mean_minutes; no_future_sampled_travel_times',
+            'travel_matrix_minutes': self.travel_matrix.tolist(),
+            'pricing': {name: float(getattr(calc, name)) for name in (
+                'express_base_fare', 'premium_base_fare', 'express_rate_per_km',
+                'premium_rate_per_km', 'average_speed', 'relocation_cost_factor')},
+            'classification': 'E if U_P-U_E < -epsilon; P if > epsilon; otherwise D',
+            'outside_option': False,
+        }
+
+
 # ========== 5. 动作评估结果类 ==========
 
-@dataclass
+@dataclass(frozen=True)
 class ActionEvaluation:
     """动作评估结果，包含Q值计算所需的所有信息"""
     action: Any  # 具体动作
@@ -278,20 +550,26 @@ class ActionEvaluation:
 
 @dataclass
 class Experience:
-    """经验回放数据 - 按照算法存储 (S_t^a, S_{t+1}, r_t^trans)
-    
-    关键改动：新增 next_action_evals 字段，存储 S_{t+1} 时所有可行动作的
-    (R_inst, post_state_vector) 对，使 learn() 不再依赖当前环境状态。
+    """后决策状态转移：区间利润已折现到 t_n，elapsed_seconds=t_next-t_n。
+
+    间隔终点为下一次受控决策或运营截止时间，并非本次动作的行程完成时间。
+    相同时刻顺序处理的事件允许 elapsed_seconds=0。
     """
     post_state: PostDecisionState  # 决策后状态 S_t^a
-    transition_reward: float = 0.0  # 转移奖励 R_trans(S_t^a, W_{t+1})
-    next_action_evals: Optional[List[Tuple[float, np.ndarray]]] = None  # S_{t+1}所有可行动作的 (R_inst, post_state_vector)
+    elapsed_seconds: float
+    transition_reward: float = 0.0  # sum_m exp(-beta*(tau_m-t_n))*r_m
+    next_action_evals: Optional[List[Tuple[float, PostDecisionState]]] = None  # S_{t+1}所有可行动作的 (R_inst, post_state_vector)
     done: bool = False  # 是否结束
+
+    def __post_init__(self):
+        self.elapsed_seconds = float(self.elapsed_seconds)
+        if not math.isfinite(self.elapsed_seconds) or self.elapsed_seconds < 0.0:
+            raise ValueError("经验的 elapsed_seconds 必须为有限非负秒数")
     
     def __str__(self) -> str:
         n_next = len(self.next_action_evals) if self.next_action_evals else 0
         return (f"Experience: TransReward={self.transition_reward:.2f}, "
-                f"NextActions={n_next}, Done={self.done}")
+                f"Elapsed={self.elapsed_seconds:.3f}s, NextActions={n_next}, Done={self.done}")
 
 # ========== 以下为第二个代码中的EfficientNHPPPassengerGenerator类 ==========
 # 注意：这里先声明类，但实际的完整类定义将在第三部分完全替换
@@ -305,7 +583,9 @@ class EfficientNHPPPassengerGenerator:
 class Network:
     """网络类，管理节点间的行程时间和车辆状态"""
     
-    def __init__(self, n_nodes: int, express_num: int, premium_num: int, travel_matrix: np.ndarray):
+    def __init__(self, n_nodes: int, express_num: int, premium_num: int, travel_matrix: np.ndarray,
+                 *, horizon_seconds: float = 7200.0, window_start_minutes: float = 1020.0,
+                 pricing_config=None):
         """
         初始化网络模型
         
@@ -319,6 +599,7 @@ class Network:
         self.express_num = express_num
         self.premium_num = premium_num
         self.total_cars = express_num + premium_num
+        self.feature_spec = PostStateFeatureSpec(n_nodes, horizon_seconds, window_start_minutes)
         
         # 行程时间矩阵（分钟）- 包括对角线上区域内行程时间
         self.travel_matrix = travel_matrix
@@ -331,7 +612,7 @@ class Network:
                 self.travel_rates[(i, j)] = self.travel_matrix[i][j]
         
         # 收益计算器
-        self.revenue_calculator = RevenueCalculator()
+        self.revenue_calculator = RevenueCalculator(pricing_config=pricing_config)
         
         # 添加日志记录器
         self.logger = logging.getLogger('environment')
@@ -347,6 +628,7 @@ class Network:
         self.total_relocation_cost = 0.0
         self.served_passengers = 0
         self.rejected_passengers = 0
+        self.served_by_vehicle_type = {"E": 0, "P": 0}
 
     def _initialize_vehicle_distribution(self):
         """初始化车辆分布"""
@@ -466,21 +748,64 @@ class Network:
         return float('inf')
 
     # ========== 核心方法：动作评估 ==========
+
+    @staticmethod
+    def _vehicle_record(vehicle_type: str, car_state: CarState, remaining_seconds: float):
+        if vehicle_type not in ("E", "P") or car_state not in (CarState.OCCUPIED, CarState.RELOCATING):
+            raise ValueError("在途车辆必须为E/P车型及载客/调位状态")
+        return (0.0 if vehicle_type == "E" else 1.0,
+                0.0 if car_state == CarState.OCCUPIED else 1.0, float(remaining_seconds))
+
+    def in_transit_vehicle_records(self, current_time: float) -> Tuple[np.ndarray, ...]:
+        """只读扫描队列，逐车保留三列，并按目的地组织；不取平均或截断ETA。"""
+        groups = [[] for _ in range(self.n_nodes)]
+        for car in self.arrival_queue:
+            groups[car.destination].append(self._vehicle_record(
+                car.vehicle_type, car.car_state, max(0.0, car.arrival_logic_time - current_time)))
+        return tuple(np.asarray(sorted(rows), dtype=np.float32).reshape(-1, 3) for rows in groups)
+
+    def build_post_decision_state(
+        self, current_time: float, vehicle_vector: Optional[np.ndarray] = None,
+        *, pending_trip: Optional[Tuple[int, str, CarState, float]] = None,
+        vehicle_records: Optional[Tuple[np.ndarray, ...]] = None,
+    ) -> PostDecisionState:
+        """候选加入一辆虚拟在途车；实际执行从队列取得相同逐车数据。"""
+        if vehicle_vector is None:
+            vehicle_vector = self.get_vehicle_distribution_vector()
+        if vehicle_records is None:
+            vehicle_records = self.in_transit_vehicle_records(current_time)
+        groups = list(vehicle_records)
+        if pending_trip is not None:
+            destination, vehicle_type, car_state, duration = pending_trip
+            # 与实际排程先加再减的浮点运算一致，便于逐字段核查候选与执行快照。
+            remaining = max(0.0, (current_time + duration) - current_time)
+            record = self._vehicle_record(vehicle_type, car_state, remaining)
+            rows = [tuple(row) for row in groups[destination]] + [record]
+            groups[destination] = np.asarray(sorted(rows), dtype=np.float32).reshape(-1, 3)
+        return PostDecisionState(vehicle_vector, self.feature_spec.clock_features(current_time),
+                                 tuple(groups), self.feature_spec.horizon_seconds)
     
-    def evaluate_dispatching_action(self, origin: int, destination: int, vehicle_type: str) -> ActionEvaluation:
+    def evaluate_dispatching_action(
+        self, origin: int, destination: int, vehicle_type: str,
+        travel_time_seconds: Optional[float] = None,
+        *, current_time: float,
+        vehicle_records: Optional[Tuple[np.ndarray, ...]] = None,
+        base_vehicle_vector: Optional[np.ndarray] = None,
+    ) -> ActionEvaluation:
         """
-        评估派单动作 - 生成行程时间、计算即时收益、并生成决策后状态
+        评估派单动作 - 使用订单行程时间计算即时收益和决策后状态
         
         Args:
             origin: 起点区域
             destination: 终点区域
             vehicle_type: 车辆类型 ("E"或"P")
+            travel_time_seconds: 订单的载客用时。单车自动派单可在此抽样一次。
             
         Returns:
             ActionEvaluation 包含行程时间、估计即时收益和决策后状态
         """
-        # 1. 生成行程时间（包括origin==destination的情况，使用随机生成）
-        travel_time_seconds = self.get_travel_time(origin, destination)
+        if travel_time_seconds is None:
+            travel_time_seconds = self.get_travel_time(origin, destination)
         
         # 2. 计算估计即时收益
         estimated_revenue = self.revenue_calculator.calculate_trip_revenue(
@@ -491,8 +816,13 @@ class Network:
         action = 0 if vehicle_type == "E" else 1  # 0=快车, 1=专车
         
         # 4. 模拟执行动作，生成决策后状态 S_t^a
-        post_state_vector = self._simulate_dispatching_action(origin, destination, vehicle_type)
-        post_decision_state = PostDecisionState(post_state_vector)
+        post_state_vector = self._simulate_dispatching_action(
+            origin, destination, vehicle_type, base_vehicle_vector=base_vehicle_vector)
+        post_decision_state = self.build_post_decision_state(
+            current_time, post_state_vector,
+            pending_trip=(destination, vehicle_type, CarState.OCCUPIED, travel_time_seconds),
+            vehicle_records=vehicle_records,
+        )
         
         return ActionEvaluation(
             action=action,
@@ -501,7 +831,11 @@ class Network:
             post_decision_state=post_decision_state
         )
     
-    def evaluate_rebalancing_action(self, origin: int, destination: int, vehicle_type: str) -> ActionEvaluation:
+    def evaluate_rebalancing_action(
+        self, origin: int, destination: int, vehicle_type: str, *, current_time: float,
+        vehicle_records: Optional[Tuple[np.ndarray, ...]] = None,
+        base_vehicle_vector: Optional[np.ndarray] = None,
+    ) -> ActionEvaluation:
         """
         评估重新平衡动作 - 生成行程时间、计算即时成本、并生成决策后状态
         
@@ -528,8 +862,12 @@ class Network:
         action = destination  # 目标区域编号
         
         # 4. 模拟执行动作，生成决策后状态 S_t^a
-        post_state_vector = self._simulate_rebalancing_action(origin, destination, vehicle_type)
-        post_decision_state = PostDecisionState(post_state_vector)
+        post_state_vector = self._simulate_rebalancing_action(
+            origin, destination, vehicle_type, base_vehicle_vector=base_vehicle_vector)
+        pending_trip = None if origin == destination else (
+            destination, vehicle_type, CarState.RELOCATING, travel_time_seconds)
+        post_decision_state = self.build_post_decision_state(
+            current_time, post_state_vector, pending_trip=pending_trip, vehicle_records=vehicle_records)
         
         return ActionEvaluation(
             action=action,
@@ -538,7 +876,8 @@ class Network:
             post_decision_state=post_decision_state
         )
     
-    def _simulate_dispatching_action(self, origin: int, destination: int, vehicle_type: str) -> np.ndarray:
+    def _simulate_dispatching_action(self, origin: int, destination: int, vehicle_type: str,
+                                    *, base_vehicle_vector: Optional[np.ndarray] = None) -> np.ndarray:
         """
         模拟派单动作，返回决策后状态向量（不实际修改网络状态）
         
@@ -550,6 +889,15 @@ class Network:
         Returns:
             模拟执行动作后的车辆分布向量
         """
+        if base_vehicle_vector is not None:
+            vector = base_vehicle_vector.copy()
+            premium = vehicle_type != 'E'
+            idle = self.premium_idle_num if premium else self.express_idle_num
+            if idle[origin] > 0:
+                vector[premium*self.n_nodes + origin] -= 1
+                offset = 2*self.n_nodes + premium*self.n_nodes**2
+                vector[offset + origin*self.n_nodes + destination] += 1
+            return vector
         # 创建当前车辆分布的深拷贝
         express_idle_copy = self.express_idle_num.copy()
         premium_idle_copy = self.premium_idle_num.copy()
@@ -573,7 +921,8 @@ class Network:
             self.express_relocation_num, self.premium_relocation_num
         )
     
-    def _simulate_rebalancing_action(self, origin: int, destination: int, vehicle_type: str) -> np.ndarray:
+    def _simulate_rebalancing_action(self, origin: int, destination: int, vehicle_type: str,
+                                    *, base_vehicle_vector: Optional[np.ndarray] = None) -> np.ndarray:
         """
         模拟重新平衡动作，返回决策后状态向量（不实际修改网络状态）
         
@@ -585,13 +934,26 @@ class Network:
         Returns:
             模拟执行动作后的车辆分布向量
         """
+        if base_vehicle_vector is not None:
+            vector = base_vehicle_vector.copy()
+            if origin != destination:
+                premium = vehicle_type != 'E'
+                idle = self.premium_idle_num if premium else self.express_idle_num
+                if idle[origin] > 0:
+                    vector[premium*self.n_nodes + origin] -= 1
+                    offset = 2*self.n_nodes + (2+premium)*self.n_nodes**2
+                    vector[offset + origin*self.n_nodes + destination] += 1
+            return vector
+        if origin == destination:
+            return self.get_vehicle_distribution_vector()
+
         # 创建当前车辆分布的深拷贝
         express_idle_copy = self.express_idle_num.copy()
         premium_idle_copy = self.premium_idle_num.copy()
         express_relocation_copy = self.express_relocation_num.copy()
         premium_relocation_copy = self.premium_relocation_num.copy()
         
-        # 模拟状态更新（不区分origin==destination的情况）
+        # 模拟跨区域调位
         if vehicle_type == "E":
             if express_idle_copy[origin] > 0:
                 express_idle_copy[origin] -= 1
@@ -645,7 +1007,8 @@ class Network:
     # ========== 核心方法：动作执行 ==========
     
     def execute_dispatching_action(self, origin: int, destination: int, vehicle_type: str, 
-                                travel_time_seconds: float, current_time: float) -> Tuple[bool, float, PostDecisionState]:
+                                travel_time_seconds: float, current_time: float,
+                                *, capture_post_state: bool = True) -> Tuple[bool, float, Optional[PostDecisionState]]:
         """
         执行派单动作 - 使用之前评估时生成的行程时间
         
@@ -653,8 +1016,9 @@ class Network:
             origin: 起点区域
             destination: 终点区域
             vehicle_type: 车辆类型 ("E"或"P")
-            travel_time_seconds: 之前评估时生成的行程时间（对于起终点相同，也是随机生成的正值）
+            travel_time_seconds: 当前订单的载客用时（包括起终点相同的订单）
             current_time: 当前逻辑时间
+            capture_post_state: 自动派单调用方不使用快照时，可省去该数据构造
             
         Returns:
             (success, actual_revenue, post_decision_state)
@@ -679,13 +1043,15 @@ class Network:
                 self.insert_arrival_queue(origin, destination, "E", CarState.OCCUPIED, arrival_time)
                 
                 # 获取真实的决策后状态 S_t^a
-                post_state_vector = self.get_vehicle_distribution_vector()
-                post_decision_state = PostDecisionState(post_state_vector)
+                if capture_post_state:
+                    post_state_vector = self.get_vehicle_distribution_vector()
+                    post_decision_state = self.build_post_decision_state(current_time, post_state_vector)
                 
                 # 更新统计
                 self.total_revenue += actual_revenue
                 self.revenue_by_type["express"] += actual_revenue
                 self.served_passengers += 1
+                self.served_by_vehicle_type["E"] += 1
                 
                 # 记录区域内出行
                 if origin == destination:
@@ -708,13 +1074,15 @@ class Network:
                 self.insert_arrival_queue(origin, destination, "P", CarState.OCCUPIED, arrival_time)
                 
                 # 获取真实的决策后状态 S_t^a
-                post_state_vector = self.get_vehicle_distribution_vector()
-                post_decision_state = PostDecisionState(post_state_vector)
+                if capture_post_state:
+                    post_state_vector = self.get_vehicle_distribution_vector()
+                    post_decision_state = self.build_post_decision_state(current_time, post_state_vector)
                 
                 # 更新统计
                 self.total_revenue += actual_revenue
                 self.revenue_by_type["premium"] += actual_revenue
                 self.served_passengers += 1
+                self.served_by_vehicle_type["P"] += 1
                 
                 # 记录区域内出行
                 if origin == destination:
@@ -746,7 +1114,7 @@ class Network:
         if origin == destination:
             # 留在原地：不更新车辆状态，不添加到队列，立即返回
             post_state_vector = self.get_vehicle_distribution_vector()
-            post_decision_state = PostDecisionState(post_state_vector)
+            post_decision_state = self.build_post_decision_state(current_time, post_state_vector)
             return True, 0.0, post_decision_state
             
         # 正常重新平衡调度
@@ -767,7 +1135,7 @@ class Network:
                 
                 # 获取真实的决策后状态 S_t^a
                 post_state_vector = self.get_vehicle_distribution_vector()
-                post_decision_state = PostDecisionState(post_state_vector)
+                post_decision_state = self.build_post_decision_state(current_time, post_state_vector)
                 
                 # 更新统计
                 self.total_relocation_cost += actual_cost
@@ -791,7 +1159,7 @@ class Network:
                 
                 # 获取真实的决策后状态 S_t^a
                 post_state_vector = self.get_vehicle_distribution_vector()
-                post_decision_state = PostDecisionState(post_state_vector)
+                post_decision_state = self.build_post_decision_state(current_time, post_state_vector)
                 
                 # 更新统计
                 self.total_relocation_cost += actual_cost
@@ -962,6 +1330,7 @@ class Network:
         self.cost_by_type = {"express": 0.0, "premium": 0.0}
         self.served_passengers = 0
         self.rejected_passengers = 0
+        self.served_by_vehicle_type = {"E": 0, "P": 0}
 # ========== 第三部分：使用nhpp包的高效NHPP乘客生成器 ==========
 
 import numpy as np
@@ -975,8 +1344,18 @@ try:
     NHPP_AVAILABLE = True
 except ImportError:
     NHPP_AVAILABLE = False
-    print("警告: 未安装nhpp包，将使用备用thinning算法")
-    print("请安装: pip install nhpp")
+
+
+def expected_passenger_count(coefficients, horizon):
+    """对非负到达强度 max(0, λ(t)) 积分。"""
+    polynomial = np.polynomial.Polynomial(coefficients)
+    roots = polynomial.roots()
+    points = sorted([0.0, horizon, *(float(r.real) for r in roots
+                                     if np.isreal(r) and 0 < r.real < horizon)])
+    integral = polynomial.integ()
+    return sum(float(integral(right) - integral(left))
+               for left, right in zip(points, points[1:])
+               if polynomial((left + right) / 2) > 0)
 
 class EfficientNHPPPassengerGenerator:
     """
@@ -984,7 +1363,12 @@ class EfficientNHPPPassengerGenerator:
     """
     
     def __init__(self, n_nodes: int, passenger_generation_logic_time: float, 
-                 nhpp_parameters: dict, use_nhpp_package: bool = True):
+                 nhpp_parameters: dict, use_nhpp_package: bool = True,
+                 legacy_passenger_generation: bool = False, *,
+                 travel_matrix: Optional[np.ndarray] = None,
+                 revenue_calculator: Optional[RevenueCalculator] = None,
+                 behavioral_epsilon: float = DEFAULT_BEHAVIORAL_EPSILON,
+                 passenger_choice_config=None):
         """
         初始化高效NHPP乘客生成器
         
@@ -995,24 +1379,53 @@ class EfficientNHPPPassengerGenerator:
                             coeff: [a0, a1, a2, a3] 对应 λ(t) = a0 + a1·t + a2·t² + a3·t³
                             lambda_max: 最大到达率（乘客/秒）
             use_nhpp_package: 是否使用nhpp包（如果可用）
+            travel_matrix: 训练期 OD 平均行程时间矩阵（分钟），用于事前效用分类
+            revenue_calculator: 与环境共用的收益/调度成本计算器
+            behavioral_epsilon: 乘客效用容忍阈值，默认4；不是智能体探索率
         """
         self.n_nodes = n_nodes
-        self.passenger_generation_logic_time = passenger_generation_logic_time
+        self.passenger_generation_logic_time = float(passenger_generation_logic_time)
+        if not math.isfinite(self.passenger_generation_logic_time) or self.passenger_generation_logic_time < 0:
+            raise ValueError("乘客生成时间必须为有限的非负数")
         self.nhpp_parameters = nhpp_parameters
+        self.legacy_passenger_generation = bool(legacy_passenger_generation)
+        self.passenger_generation_mode = 'legacy' if self.legacy_passenger_generation else 'corrected'
         
         # 分离系数和λ_max
         self.coefficients_dict = {}
         self.lambda_max_dict = {}
         
         for (i, j), (coeff, lambda_max) in nhpp_parameters.items():
+            coeff = np.asarray(coeff, dtype=float)
+            if coeff.shape != (4,) or not np.all(np.isfinite(coeff)):
+                raise ValueError(f"OD({i}→{j}) 的需求系数必须为四个有限数")
+            if not math.isfinite(lambda_max) or lambda_max < 0:
+                raise ValueError(f"OD({i}→{j}) 的到达率上界无效")
+            if self.legacy_passenger_generation:
+                # 旧版利润对照：保留表内上界，不按多项式极值修正。
+                self.coefficients_dict[(i, j)] = coeff
+                self.lambda_max_dict[(i, j)] = lambda_max
+                continue
+            polynomial = np.polynomial.Polynomial(coeff)
+            horizon = self.passenger_generation_logic_time
+            points = [0.0, horizon, *(float(r.real) for r in polynomial.deriv().roots()
+                                      if np.isreal(r) and 0 < r.real < horizon)]
+            bound = max(lambda_max, float(np.max(polynomial(points))))
+            if not math.isfinite(bound):
+                raise ValueError(f"OD({i}→{j}) 的到达强度不是有限数")
             self.coefficients_dict[(i, j)] = coeff
-            self.lambda_max_dict[(i, j)] = lambda_max
+            self.lambda_max_dict[(i, j)] = bound * (1 + 1e-10)
         
         # 检查nhpp包是否可用
-        self.use_nhpp = use_nhpp_package and NHPP_AVAILABLE
+        # 旧训练记录实际使用备用 thinning；不随当前是否安装 nhpp 改变生成方式。
+        self.use_nhpp = use_nhpp_package and NHPP_AVAILABLE and not self.legacy_passenger_generation
         
-        # 乘客类型生成概率 [快车, 双类型, 专车]
-        self.passenger_type_probs = [0.5, 0.3, 0.2]
+        # 每个 OD 按效用划分类型，行为 epsilon 与智能体探索率分开。
+        if travel_matrix is None or np.shape(travel_matrix) != (n_nodes, n_nodes):
+            raise ValueError("按效用生成乘客需要提供对应区域的 travel_matrix（分钟）")
+        self.utility_choice = UtilityPassengerChoice(
+            travel_matrix, revenue_calculator if revenue_calculator is not None else RevenueCalculator(),
+            behavioral_epsilon, passenger_choice_config=passenger_choice_config)
         
         # 乘客队列
         self.passenger_queue = deque()
@@ -1040,14 +1453,16 @@ class EfficientNHPPPassengerGenerator:
         self.logger = logging.getLogger('environment')
         
         self.logger.info(f"高效NHPP乘客生成器初始化完成")
+        self.logger.info(f"乘客生成模式: {self.passenger_generation_mode}")
+        self.logger.info("乘客类型按效用确定：行为 epsilon=%.1f，c=gamma+beta，质量60/100",
+                         self.utility_choice.behavioral_epsilon)
         self.logger.info(f"使用{'nhpp包' if self.use_nhpp else '备用thinning算法'}")
         self.logger.info(f"OD对数量: {len(self.coefficients_dict)}")
         self.logger.info(f"总λ_max: {self.generation_stats['total_lambda_max']:.6f} 乘客/秒")
-        self.logger.info(f"理论最大乘客数/2小时: {self.generation_stats['total_lambda_max'] * 7200:.0f}")
+        self.logger.info(f"乘客期望数上界: {self.generation_stats['total_lambda_max'] * self.passenger_generation_logic_time:.0f}")
         
         if not self.use_nhpp and use_nhpp_package:
-            self.logger.warning("nhpp包不可用，将使用备用thinning算法")
-            self.logger.info("建议安装: pip install nhpp")
+            self.logger.info("nhpp 接口不可用，使用本地 thinning 算法")
     
     def _create_lambda_function(self, coeff):
         """创建λ(t)函数"""
@@ -1096,8 +1511,7 @@ class EfficientNHPPPassengerGenerator:
             return events
             
         except Exception as e:
-            self.logger.error(f"使用nhpp包生成OD({i}→{j})时出错: {e}")
-            return np.array([])
+            raise RuntimeError(f"使用nhpp包生成OD({i}→{j})失败") from e
     
     def _generate_with_backup_thinning(self, i: int, j: int) -> np.ndarray:
         """
@@ -1110,6 +1524,9 @@ class EfficientNHPPPassengerGenerator:
         Returns:
             事件时间数组（秒）
         """
+        if self.legacy_passenger_generation:
+            return self._generate_with_legacy_thinning(i, j)
+
         coeff = self.coefficients_dict.get((i, j))
         lambda_max = self.lambda_max_dict.get((i, j), 0.0)
         
@@ -1123,55 +1540,55 @@ class EfficientNHPPPassengerGenerator:
         events = []
         t = 0.0
         
-        # 设置最大迭代次数
-        max_iterations = int(lambda_max * self.passenger_generation_logic_time * 3)
-        
-        for _ in range(max_iterations):
-            # 生成指数分布的时间间隔
-            u = np.random.random()
-            interval = -np.log(1 - u) / lambda_max
-            t += interval
+        while True:
+            t += np.random.exponential(1.0 / lambda_max)
             
             if t >= self.passenger_generation_logic_time:
                 break
             
             # 计算接受概率
             lambda_current = lambda_func(t)
-            accept_prob = lambda_current / lambda_max if lambda_max > 0 else 0
-            accept_prob = min(1.0, max(0.0, accept_prob))
+            accept_prob = lambda_current / lambda_max
+            if accept_prob > 1.0:
+                raise RuntimeError(f"OD({i}→{j}) 在 {t:.3f}s 的到达率超过上界")
             
             if np.random.random() < accept_prob:
                 events.append(t)
         
         return np.array(events)
     
+    def _generate_with_legacy_thinning(self, i: int, j: int) -> np.ndarray:
+        """复现修复前的随机数变换、迭代上限和接受概率截断，仅用于旧版对照。"""
+        coeff = self.coefficients_dict.get((i, j))
+        lambda_max = self.lambda_max_dict.get((i, j), 0.0)
+        if coeff is None or lambda_max <= 0:
+            return np.array([])
+        lambda_func = self._create_lambda_function(coeff)
+        events = []
+        t = 0.0
+        max_iterations = int(lambda_max * self.passenger_generation_logic_time * 3)
+        for _ in range(max_iterations):
+            u = np.random.random()
+            interval = -np.log(1 - u) / lambda_max
+            t += interval
+            if t >= self.passenger_generation_logic_time:
+                break
+            lambda_current = lambda_func(t)
+            accept_prob = lambda_current / lambda_max if lambda_max > 0 else 0
+            accept_prob = min(1.0, max(0.0, accept_prob))
+            if np.random.random() < accept_prob:
+                events.append(t)
+        return np.array(events)
+
     def _compute_expected_passengers(self):
-        """计算期望乘客数 - 使用数值积分"""
-        total_expected = 0.0
-        
-        T = self.passenger_generation_logic_time
-        
-        for (i, j), coeff in self.coefficients_dict.items():
-            a0, a1, a2, a3 = coeff
-            
-            # 对λ(t)在[0,T]上数值积分
-            # ∫[0,T] (a0 + a1·t + a2·t² + a3·t³) dt
-            # = a0·T + a1·T²/2 + a2·T³/3 + a3·T⁴/4
-            
-            if T > 0:
-                integral = a0*T + a1*(T**2)/2 + a2*(T**3)/3 + a3*(T**4)/4
-                total_expected += max(0, integral)
-        
+        """计算各 OD 的乘客期望数和其中的区域内出行。"""
+        expected_by_od = {
+            od: expected_passenger_count(coeff, self.passenger_generation_logic_time)
+            for od, coeff in self.coefficients_dict.items()
+        }
+        total_expected = sum(expected_by_od.values())
+        same_od_expected = sum(count for (i, j), count in expected_by_od.items() if i == j)
         self.generation_stats['expected_total_passengers'] = total_expected
-        
-        # 计算区域内出行的期望值
-        same_od_expected = 0.0
-        for i in range(self.n_nodes):
-            if (i, i) in self.coefficients_dict:
-                a0, a1, a2, a3 = self.coefficients_dict[(i, i)]
-                integral = a0*T + a1*(T**2)/2 + a2*(T**3)/3 + a3*(T**4)/4
-                same_od_expected += max(0, integral)
-        
         self.generation_stats['expected_same_od_passengers'] = same_od_expected
         self.generation_stats['same_od_proportion'] = same_od_expected / total_expected if total_expected > 0 else 0
         
@@ -1207,7 +1624,7 @@ class EfficientNHPPPassengerGenerator:
             od_keys = list(self.coefficients_dict.keys())
             
             # 使用线程池并行生成
-            with ThreadPoolExecutor(max_workers=min(8, len(od_keys))) as executor:
+            with ThreadPoolExecutor(max_workers=max(1, min(8, len(od_keys)))) as executor:
                 # 提交所有任务
                 future_to_od = {}
                 for od_key in od_keys:
@@ -1236,7 +1653,7 @@ class EfficientNHPPPassengerGenerator:
                                 lambda_max = self.lambda_max_dict.get((i, j), 0)
                                 self.logger.debug(f"OD({i}→{j}): λ_max={lambda_max:.6f}, 生成{len(arrivals)}名乘客")
                     except Exception as e:
-                        self.logger.error(f"生成OD({i}→{j})时出错: {e}")
+                        raise RuntimeError(f"生成OD({i}→{j})失败") from e
         except ImportError:
             # 如果没有concurrent.futures，使用串行生成
             self.logger.warning("未找到concurrent.futures，使用串行生成")
@@ -1263,17 +1680,12 @@ class EfficientNHPPPassengerGenerator:
         
         self.logger.info(f"共生成{len(all_arrivals)}个候选到达时间，正在分配乘客类型...")
         
-        # 批量创建乘客
-        for arrival_time, origin, destination in all_arrivals:
-            # 生成乘客类型
-            passenger_type_idx = np.random.choice([0, 1, 2], p=self.passenger_type_probs)
-            
-            if passenger_type_idx == 0:
-                passenger_type = PassengerType.EXPRESS
-            elif passenger_type_idx == 1:
-                passenger_type = PassengerType.DUAL
-            else:
-                passenger_type = PassengerType.PREMIUM
+        # 所有到达先生成完，再独立抽取偏好；分类不使用车辆可用性或未来行程。
+        labels = self.utility_choice.sample_types(
+            [item[1] for item in all_arrivals], [item[2] for item in all_arrivals])
+        kinds = (PassengerType.EXPRESS, PassengerType.DUAL, PassengerType.PREMIUM)
+        for (arrival_time, origin, destination), label in zip(all_arrivals, labels):
+            passenger_type = kinds[int(label)]
             
             # 创建乘客
             passenger = Passenger(
@@ -1361,7 +1773,7 @@ class EfficientNHPPPassengerGenerator:
         self.logger.info("-"*60)
         self.logger.info(f"生成耗时: {gen_time:.3f}秒")
         self.logger.info(f"系统总λ_max: {total_lambda_max:.6f} 乘客/秒")
-        self.logger.info(f"理论最大乘客数: {total_lambda_max * self.passenger_generation_logic_time:.0f}")
+        self.logger.info(f"乘客期望数上界: {total_lambda_max * self.passenger_generation_logic_time:.0f}")
         self.logger.info(f"理论期望乘客数: {expected:.1f}")
         self.logger.info(f"实际生成乘客数: {actual}")
         
@@ -1442,17 +1854,18 @@ class EfficientNHPPPassengerGenerator:
         return self.coefficients_dict.get((i, j)) 
 # ========== 第四部分：强化学习环境 ==========
 
-import gym
-from gym import spaces
-
-class EfficientNHPPRideHailingEnv(gym.Env):
-    """双服务网约车环境 - 使用高效NHPP乘客生成器"""
-    
-    metadata = {'render.modes': ['human']}
+class EfficientNHPPRideHailingEnv:
+    """Event-driven SMDP environment for heterogeneous ride-hailing."""
     
     def __init__(self, n_nodes: int, express_num: int, premium_num: int, 
                  travel_matrix: np.ndarray, nhpp_parameters: dict,
-                 passenger_generation_time: float, use_nhpp_package: bool = True):
+                 passenger_generation_time: float, use_nhpp_package: bool = False,
+                 window_start_minutes: float = 1020.0,
+                 legacy_passenger_generation: bool = False,
+                 beta_per_second: float = DEFAULT_BETA_PER_SECOND,
+                 behavioral_epsilon: float = DEFAULT_BEHAVIORAL_EPSILON,
+                 pricing_config=None,
+                 passenger_choice_config=None):
         """
         初始化环境（使用NHPP乘客生成器）
         
@@ -1464,10 +1877,9 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             nhpp_parameters: NHPP参数字典，格式为{(i,j): (coeff, lambda_max)}
                             coeff: [a0, a1, a2, a3] 对应 λ(t) = a0 + a1·t + a2·t² + a3·t³
                             lambda_max: 最大到达率（乘客/秒）
-            passenger_generation_time: 乘客生成时间（秒）
+            passenger_generation_time: 每回合的运营截止时间（秒）
             use_nhpp_package: 是否使用nhpp包（如果可用）
         """
-        super(EfficientNHPPRideHailingEnv, self).__init__()
 
         self.logger = logging.getLogger('environment')
         self.summary_logger = logging.getLogger('summary')
@@ -1478,17 +1890,31 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         self.travel_matrix = travel_matrix
         self.nhpp_parameters = nhpp_parameters
         self.passenger_generation_time = passenger_generation_time
+        self.beta_per_second = _validate_beta(beta_per_second)
+        self.window_start_minutes = window_start_minutes
+        self.legacy_passenger_generation = bool(legacy_passenger_generation)
+        self.passenger_generation_mode = 'legacy' if self.legacy_passenger_generation else 'corrected'
 
         
         # 初始化网络
-        self.network = Network(n_nodes, express_num, premium_num, travel_matrix)
+        self.network = Network(n_nodes, express_num, premium_num, travel_matrix,
+                               horizon_seconds=passenger_generation_time,
+                               window_start_minutes=window_start_minutes,
+                               pricing_config=pricing_config)
+        self.feature_spec = self.network.feature_spec
+        self._invalidate_action_cache()
         
         # 初始化NHPP乘客生成器（替换原来的SimplePassengerGenerator）
         self.passenger_generator = EfficientNHPPPassengerGenerator(
             n_nodes=n_nodes,
             passenger_generation_logic_time=passenger_generation_time,
             nhpp_parameters=nhpp_parameters,
-            use_nhpp_package=use_nhpp_package
+            use_nhpp_package=use_nhpp_package,
+            legacy_passenger_generation=self.legacy_passenger_generation,
+            travel_matrix=travel_matrix,
+            revenue_calculator=self.network.revenue_calculator,
+            behavioral_epsilon=behavioral_epsilon,
+            passenger_choice_config=passenger_choice_config,
         )
         
         # 状态空间定义
@@ -1497,18 +1923,7 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         # 注意：乘客信息S_t^1是n_nodes * n_nodes维，包括origin==destination的情况
         pre_state_dim = (n_nodes * n_nodes) + (2 * n_nodes) + vehicle_dist_dim
         
-        # 状态空间（连续的数值向量）
-        self.observation_space = spaces.Box(
-            low=-np.inf, 
-            high=np.inf, 
-            shape=(pre_state_dim,),  # 使用决策前状态作为观察
-            dtype=np.float32
-        )
-        
-        # 动作空间
-        # 注意：动作空间是动态的，取决于当前状态类型
-        # 这里先定义最大动作空间
-        self.max_action_space = spaces.Discrete(max(n_nodes, 2))
+        self.pre_state_dim = pre_state_dim
         
         # 当前状态和统计
         self.current_time = 0.0
@@ -1517,16 +1932,20 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         self.current_vehicle_completion = None
         self.episode_step = 0
         self.episode_reward = 0.0
+        self.episode_discounted_profit = 0.0
         self.episode_revenue = 0.0
         self.episode_cost = 0.0
         self.episode_served = 0
         self.episode_rejected = 0
+        self.episode_same_od_served = 0
+        self.episode_same_od_rejected = 0
+        self._reset_passenger_plot_stats()
         
         # 经验缓存（用于训练）
         self.current_experience = None
         
         self.logger.info(f"高效NHPP网约车环境初始化完成")
-        self.logger.info(f"使用{'nhpp包' if use_nhpp_package else '备用thinning算法'}")
+        self.logger.info(f"使用{'nhpp包' if self.passenger_generator.use_nhpp else '备用thinning算法'}")
         self.logger.info(f"NHPP参数数量: {len(nhpp_parameters)}")
         
     def _get_vehicle_distribution_dim(self) -> int:
@@ -1536,31 +1955,77 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         # 占用车辆: n_nodes * n_nodes * 2 (所有OD对 × 2种车辆，包括origin==destination)
         # 调度车辆: n_nodes * n_nodes * 2 (所有OD对 × 2种车辆，包括origin==destination)
         return (n_nodes * 2) + (n_nodes * n_nodes * 2) + (n_nodes * n_nodes * 2)
+
+    def _invalidate_action_cache(self):
+        self._action_evals_cache = None
+        self._action_cache_state = None
+        self._action_cache_time = None
     
     def _get_next_event(self):
-        # 乘客生成器使用独立的时间生成了乘客
-        # Episode结束条件：乘客队列为空且没有在途车辆
-        
-        # 乘客队列为空
-        if self.passenger_generator.get_queue_length() == 0:
-            # 检查是否还有在途车辆
-            next_vehicle_time = self.network.get_earliest_arrival_time()
-            if next_vehicle_time < float('inf'):
-                return next_vehicle_time, 'vehicle_arrival'
-            else:
-                # 既没有乘客，也没有在途车辆，episode结束
-                return float('inf'), 'episode_end'
+        """在回合截止时间前处理事件，截止时刻结束回合。"""
+        horizon = self.passenger_generation_time
+        next_passenger_time = self.passenger_generator.get_next_passenger_time()
+        next_vehicle_time = self.network.get_earliest_arrival_time()
+
+        if self.current_time >= horizon or min(next_passenger_time, next_vehicle_time) >= horizon:
+            return horizon, 'episode_end'
+        if next_passenger_time <= next_vehicle_time:
+            return next_passenger_time, 'passenger_arrival'
+        return next_vehicle_time, 'vehicle_arrival'
+
+    def _reset_passenger_plot_stats(self):
+        self.episode_served_by_type = {kind: 0 for kind in PassengerType}
+        self.episode_rejected_by_type = {kind: 0 for kind in PassengerType}
+
+    def _record_passenger_outcome(self, served: bool, same_od: bool,
+                                  passenger_type: PassengerType):
+        """每位乘客在实际服务或流失时计数，候选动作评估不计数。"""
+        if served:
+            self.episode_served += 1
+            self.episode_same_od_served += int(same_od)
+            self.episode_served_by_type[passenger_type] += 1
         else:
-            # 正常处理事件
-            next_passenger_time = self.passenger_generator.get_next_passenger_time()
-            next_vehicle_time = self.network.get_earliest_arrival_time()
-            
-            next_event_time = min(next_passenger_time, next_vehicle_time)
-            if next_event_time == next_passenger_time:
-                return next_passenger_time, 'passenger_arrival'
-            else:
-                return next_vehicle_time, 'vehicle_arrival'
-    
+            self.episode_rejected += 1
+            self.episode_same_od_rejected += int(same_od)
+            self.episode_rejected_by_type[passenger_type] += 1
+            self.network.rejected_passengers += 1
+
+    def get_passenger_plot_statistics(self, validate: bool = False) -> Dict[str, Any]:
+        """返回绘图原始计数；validate=True 用于完整回合结束后核对人数。"""
+        labels = {
+            PassengerType.EXPRESS: "express",
+            PassengerType.PREMIUM: "premium",
+            PassengerType.DUAL: "dual",
+        }
+        stats = {}
+        for kind, label in labels.items():
+            stats[f"served_{label}"] = self.episode_served_by_type[kind]
+            stats[f"rejected_{label}"] = self.episode_rejected_by_type[kind]
+            stats[f"generated_{label}"] = self.passenger_generator.generation_stats[f"{label}_count"]
+        stats["served_by_express_vehicle"] = self.network.served_by_vehicle_type["E"]
+        stats["served_by_premium_vehicle"] = self.network.served_by_vehicle_type["P"]
+        # 车型口径包含由 P 车服务的 D 型乘客；另存乘客类型口径，避免混用。
+        for name, count in (("premium_service_ratio", stats["served_by_premium_vehicle"]),
+                            ("premium_passenger_ratio", stats["served_premium"])):
+            ratio = count / self.episode_served if self.episode_served else None
+            stats[name] = ratio
+            stats[f"{name}_pct"] = ratio * 100.0 if ratio is not None else None
+        if validate:
+            if sum(self.episode_served_by_type.values()) != self.episode_served:
+                raise RuntimeError("三类乘客的服务人数之和与服务总人数不一致")
+            if sum(self.episode_rejected_by_type.values()) != self.episode_rejected:
+                raise RuntimeError("三类乘客的流失人数之和与流失总人数不一致")
+            if sum(self.network.served_by_vehicle_type.values()) != self.episode_served:
+                raise RuntimeError("两种车型的服务人数之和与服务总人数不一致")
+            if self.network.served_passengers != self.episode_served or self.network.rejected_passengers != self.episode_rejected:
+                raise RuntimeError("网络与环境的服务或流失总人数不一致")
+            for label in labels.values():
+                if stats[f"served_{label}"] + stats[f"rejected_{label}"] != stats[f"generated_{label}"]:
+                    raise RuntimeError(f"{label} 乘客的服务与流失人数未覆盖该回合全部到达乘客")
+            if self.episode_served + self.episode_rejected != self.passenger_generator.generation_stats["actual_total_passengers"]:
+                raise RuntimeError("服务与流失总人数未覆盖该回合全部到达乘客")
+        return stats
+
     def _handle_passenger_arrival(self, passenger: Passenger) -> Tuple[PreDecisionState, bool]:
         """
         处理乘客到达事件
@@ -1581,48 +2046,52 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             # 快车专用乘客
             if self.network.has_idle_vehicles_at_node(origin, "E"):
                 # 有快车可用，自动分配
-                action_eval = self.network.evaluate_dispatching_action(origin, destination, "E")
+                travel_time_seconds = self.network.get_travel_time(origin, destination)
                 success, revenue, post_state = self.network.execute_dispatching_action(
                     origin, destination, "E", 
-                    action_eval.travel_time_seconds, 
-                    self.current_time
+                    travel_time_seconds,
+                    self.current_time, capture_post_state=False
                 )
                 if success:
                     is_same = "（起终点相同）" if origin == destination else ""
-                    self.logger.info(f"乘客{passenger.passenger_id}: 快车专用乘客{is_same}，自动分配快车，行程时间{action_eval.travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
+                    self.logger.info(f"乘客{passenger.passenger_id}: 快车专用乘客{is_same}，自动分配快车，行程时间{travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
                     self.episode_revenue += revenue
-                    self.episode_reward += revenue
-                    self.episode_served += 1
+                    self._record_profit(revenue)
+                    self._record_passenger_outcome(True, origin == destination, passenger_type)
+                else:
+                    self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
             else:
                 # 无快车可用，乘客流失
                 is_same = "（起终点相同）" if origin == destination else ""
                 self.logger.info(f"乘客{passenger.passenger_id}: 快车专用乘客{is_same}，无快车可用，乘客流失")
-                self.episode_rejected += 1
+                self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
                 
         elif passenger_type == PassengerType.PREMIUM:
             # 专车专用乘客
             if self.network.has_idle_vehicles_at_node(origin, "P"):
                 # 有专车可用，自动分配
-                action_eval = self.network.evaluate_dispatching_action(origin, destination, "P")
+                travel_time_seconds = self.network.get_travel_time(origin, destination)
                 success, revenue, post_state = self.network.execute_dispatching_action(
                     origin, destination, "P", 
-                    action_eval.travel_time_seconds, 
-                    self.current_time
+                    travel_time_seconds,
+                    self.current_time, capture_post_state=False
                 )
                 if success:
                     is_same = "（起终点相同）" if origin == destination else ""
-                    self.logger.info(f"乘客{passenger.passenger_id}: 专车专用乘客{is_same}，自动分配专车，行程时间{action_eval.travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
+                    self.logger.info(f"乘客{passenger.passenger_id}: 专车专用乘客{is_same}，自动分配专车，行程时间{travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
                     self.episode_revenue += revenue
-                    self.episode_reward += revenue
-                    self.episode_served += 1
+                    self._record_profit(revenue)
+                    self._record_passenger_outcome(True, origin == destination, passenger_type)
+                else:
+                    self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
             else:
                 # 无专车可用，乘客流失
                 is_same = "（起终点相同）" if origin == destination else ""
                 self.logger.info(f"乘客{passenger.passenger_id}: 专车专用乘客{is_same}，无专车可用，乘客流失")
-                self.episode_rejected += 1
+                self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
                 
         else:  # PassengerType.DUAL
@@ -1637,44 +2106,49 @@ class EfficientNHPPRideHailingEnv(gym.Env):
                 self.current_passenger = passenger
                 decision_state = PreDecisionState(
                     state_type=DecisionType.DISPATCHING,
-                    passenger_info=(origin, destination)
+                    passenger_info=(origin, destination),
+                    passenger_travel_time_seconds=self.network.get_travel_time(origin, destination),
                 )
                 return decision_state, True
             elif has_express:
                 # 只有快车可用，自动分配快车
-                action_eval = self.network.evaluate_dispatching_action(origin, destination, "E")
+                travel_time_seconds = self.network.get_travel_time(origin, destination)
                 success, revenue, post_state = self.network.execute_dispatching_action(
                     origin, destination, "E", 
-                    action_eval.travel_time_seconds, 
-                    self.current_time
+                    travel_time_seconds,
+                    self.current_time, capture_post_state=False
                 )
                 if success:
                     is_same = "（起终点相同）" if origin == destination else ""
-                    self.logger.info(f"乘客{passenger.passenger_id}: 双类型乘客{is_same}，只有快车可用，自动分配快车，行程时间{action_eval.travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
+                    self.logger.info(f"乘客{passenger.passenger_id}: 双类型乘客{is_same}，只有快车可用，自动分配快车，行程时间{travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
                     self.episode_revenue += revenue
-                    self.episode_reward += revenue
-                    self.episode_served += 1
+                    self._record_profit(revenue)
+                    self._record_passenger_outcome(True, origin == destination, passenger_type)
+                else:
+                    self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
             elif has_premium:
                 # 只有专车可用，自动分配专车
-                action_eval = self.network.evaluate_dispatching_action(origin, destination, "P")
+                travel_time_seconds = self.network.get_travel_time(origin, destination)
                 success, revenue, post_state = self.network.execute_dispatching_action(
                     origin, destination, "P", 
-                    action_eval.travel_time_seconds, 
-                    self.current_time
+                    travel_time_seconds,
+                    self.current_time, capture_post_state=False
                 )
                 if success:
                     is_same = "（起终点相同）" if origin == destination else ""
-                    self.logger.info(f"乘客{passenger.passenger_id}: 双类型乘客{is_same}，只有专车可用，自动分配专车，行程时间{action_eval.travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
+                    self.logger.info(f"乘客{passenger.passenger_id}: 双类型乘客{is_same}，只有专车可用，自动分配专车，行程时间{travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
                     self.episode_revenue += revenue
-                    self.episode_reward += revenue
-                    self.episode_served += 1
+                    self._record_profit(revenue)
+                    self._record_passenger_outcome(True, origin == destination, passenger_type)
+                else:
+                    self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
             else:
                 # 两种车都无，乘客流失
                 is_same = "（起终点相同）" if origin == destination else ""
                 self.logger.info(f"乘客{passenger.passenger_id}: 双类型乘客{is_same}，两种车都无，乘客流失")
-                self.episode_rejected += 1
+                self._record_passenger_outcome(False, origin == destination, passenger_type)
                 return None, False
     
     def _handle_vehicle_arrival(self, car: CarOnTheWay) -> Tuple[PreDecisionState, bool]:
@@ -1726,12 +2200,33 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         
         return None, False
     
+    def _record_profit(self, amount: float):
+        """在利润确认时点同时累计原始利润和折现到回合起点的利润。"""
+        self.episode_reward += amount
+        self.episode_discounted_profit += time_discount(self.beta_per_second, self.current_time) * amount
+
+    def _transition_info(self, start_time: float, raw_reward_before: float) -> dict:
+        info = self._get_info()
+        elapsed = self.current_time - start_time
+        info.update(elapsed_seconds=elapsed,
+                    transition_discount=time_discount(self.beta_per_second, elapsed),
+                    transition_reward_undiscounted=self.episode_reward - raw_reward_before)
+        return info
+
     def step(self, action: Any, action_info: Optional[Dict] = None) -> Tuple[np.ndarray, float, bool, dict]:
-        """
-        执行动作
-        """
+        """返回 R_inst + U_beta，二者均以本次决策时刻计价；info 同时提供原始利润。"""
         if self.current_pre_state is None:
             raise ValueError("没有待处理的决策状态")
+        self.current_experience = None
+        if not isinstance(action, (int, np.integer)) or action not in self.get_valid_actions():
+            raise ValueError(f"当前决策不支持动作 {action!r}")
+
+        # 即使调用方省略 action_info，也只能执行本次决策缓存中的样本。
+        selected_eval = next(ae for ae in self.evaluate_actions() if ae.action == action)
+        supplied_duration = (action_info or {}).get('travel_time_seconds')
+        if supplied_duration is not None and not math.isclose(
+                float(supplied_duration), selected_eval.travel_time_seconds, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError("执行用时与当前候选缓存不一致；请使用本次 evaluate_actions() 的结果")
         
         # 执行动作
         reward = 0.0
@@ -1740,6 +2235,9 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         if self.current_pre_state.state_type == DecisionType.DISPATCHING:
             # 派单决策
             origin, destination = self.current_pre_state.passenger_info
+            # 实际需决策的派单均为 D 型；兼容直接构建决策状态的调用方。
+            passenger_type = (self.current_passenger.passenger_type
+                              if self.current_passenger is not None else PassengerType.DUAL)
             
             # 记录是否区域内出行
             is_same = origin == destination
@@ -1754,18 +2252,11 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             if not self.network.has_idle_vehicles_at_node(origin, vehicle_type):
                 # 动作无效：没有对应类型的车辆
                 same_str = "（区域内出行）" if is_same else ""
-                self.logger.info(f"警告：动作无效！区域{origin}没有{vehicle_type}车可用{same_str}")
+                self.logger.warning(f"动作无效！区域{origin}没有{vehicle_type}车可用{same_str}")
                 reward = 0.0
-                self.episode_rejected += 1
+                self._record_passenger_outcome(False, origin == destination, passenger_type)
             else:
-                # 执行动作
-                if action_info and 'travel_time_seconds' in action_info:
-                    # 使用智能体提供的行程时间
-                    travel_time_seconds = action_info['travel_time_seconds']
-                else:
-                    # 如果没有提供，则重新生成（不推荐）
-                    self.logger.info(f"警告：智能体未提供行程时间，重新生成")
-                    travel_time_seconds = self.network.get_travel_time(origin, destination)
+                travel_time_seconds = selected_eval.travel_time_seconds
                 
                 # 执行动作
                 success, revenue, post_state = self.network.execute_dispatching_action(
@@ -1777,13 +2268,13 @@ class EfficientNHPPRideHailingEnv(gym.Env):
                 if success:
                     reward = revenue
                     self.episode_revenue += revenue
-                    self.episode_served += 1
+                    self._record_passenger_outcome(True, origin == destination, passenger_type)
                     same_str = "（区域内出行）" if is_same else ""
                     self.logger.info(f"执行派单决策{same_str}: 派{vehicle_type}车服务乘客，行程时间{travel_time_seconds:.1f}s，收益¥{revenue:.2f}")
                 else:
                     # 如果执行失败，乘客流失
                     reward = 0.0
-                    self.episode_rejected += 1
+                    self._record_passenger_outcome(False, origin == destination, passenger_type)
                     same_str = "（区域内出行）" if is_same else ""
                     self.logger.info(f"执行派单决策失败{same_str}: 无{vehicle_type}车可用，乘客流失")
         
@@ -1796,23 +2287,14 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             is_same = zone == destination
             
             # 检查动作有效性
-            if destination < 0 or destination >= self.n_nodes:
-                # 动作无效：目标区域不存在
-                self.logger.info(f"警告：动作无效！目标区域{destination}不存在")
-                reward = 0.0
-            elif not self.network.has_idle_vehicles_at_node(zone, vehicle_type):
+            if not self.network.has_idle_vehicles_at_node(zone, vehicle_type):
                 # 动作无效：没有对应类型的车辆
                 same_str = "（留在原地）" if is_same else ""
-                self.logger.info(f"警告：动作无效！区域{zone}没有{vehicle_type}车可用{same_str}")
+                self.logger.warning(f"动作无效！区域{zone}没有{vehicle_type}车可用{same_str}")
                 reward = 0.0
             else:
                 # 执行动作
-                if action_info and 'travel_time_seconds' in action_info:
-                    # 使用智能体提供的行程时间
-                    travel_time_seconds = action_info['travel_time_seconds']
-                else:
-                    # 如果没有提供，则重新生成（不推荐）
-                    travel_time_seconds = 0 if is_same else self.network.get_travel_time(zone, destination)
+                travel_time_seconds = selected_eval.travel_time_seconds
                 
                 # 执行动作
                 success, cost, post_state = self.network.execute_rebalancing_action(
@@ -1833,29 +2315,41 @@ class EfficientNHPPRideHailingEnv(gym.Env):
                     self.logger.info(f"执行重新平衡决策失败")
         
         # 更新总奖励
-        self.episode_reward += reward
-        
-        # 存储经验（仅保留 post_state，其余字段由 Trainer 回填）
-        if post_state is not None:
-            self.current_experience = Experience(
-                post_state=post_state,
-            )
+        self._record_profit(reward)
+        self.episode_step += 1
         
         # 重置当前状态
+        self._invalidate_action_cache()
         self.current_pre_state = None
         self.current_passenger = None
         self.current_vehicle_completion = None
         
-        # 推进到下一个事件
-        return self._advance_to_next_event()
+        observation, transition_reward, done, info = self._advance_to_next_event()
+        if post_state is not None:
+            self.current_experience = Experience(
+                post_state=post_state,
+                elapsed_seconds=info['elapsed_seconds'],
+                transition_reward=transition_reward,
+                done=done,
+            )
+        info['current_experience'] = self.current_experience
+        info['immediate_reward'] = reward
+        info['transition_reward'] = transition_reward
+        info['step_profit_undiscounted'] = reward + info['transition_reward_undiscounted']
+        return observation, reward + transition_reward, done, info
     
     def _advance_to_next_event(self) -> Tuple[np.ndarray, float, bool, dict]:
         """
-        推进到下一个事件
+        推进到下一次受控决策或回合结束，逐笔折现期间自动派单利润到起点。
+        初始 reset 的自动派单也计入 episode_discounted_profit。
         
         Returns:
             (observation, reward, done, info)
         """
+        self._invalidate_action_cache()
+        reward_before = self.episode_reward
+        start_time = self.current_time
+        transition_reward = 0.0
         while True:
             # 获取下一个事件
             next_event_time, event_type = self._get_next_event()
@@ -1866,68 +2360,73 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             
             # 处理事件
             if event_type == 'episode_end':
-                # Episode结束条件：乘客队列为空且没有在途车辆
+                # 截止时保留车队快照，下一回合 reset() 一并重置车队和事件队列。
+                self.current_pre_state = None
+                self.current_passenger = None
+                self.current_vehicle_completion = None
+                self.current_experience = None
                 done = True
                 observation = self._get_observation(None)
-                
-                # 如果有未完成的经验，标记为结束
-                if self.current_experience is not None:
-                    self.current_experience.done = True
-                
-                info = self._get_info()
+                info = self._transition_info(start_time, reward_before)
                 
                 # 统计起终点相同的乘客服务情况
                 total_same_od = self.passenger_generator.generation_stats.get('same_origin_destination_count', 0)
                 self.logger.info(f"Episode结束: 当前时间={self.current_time:.2f}s, 已服务乘客={self.episode_served}")
                 if total_same_od > 0:
-                    self.logger.info(f"  其中起终点相同的乘客: 生成{total_same_od}个，服务{self.episode_served}个，流失{self.episode_rejected}个")
+                    self.logger.info(f"  其中起终点相同的乘客: 生成{total_same_od}个，服务{self.episode_same_od_served}个，流失{self.episode_same_od_rejected}个")
                 
                 # 将摘要信息输出到控制台
-                self.summary_logger.info(f"Episode结束: 服务={self.episode_served}, 流失={self.episode_rejected}, "
+                self.summary_logger.debug(f"Episode结束: 服务={self.episode_served}, 流失={self.episode_rejected}, "
                                         f"收入={self.episode_revenue:.1f}, 成本={self.episode_cost:.1f}, "
                                         f"利润={self.episode_revenue + self.episode_cost:.1f}")
-                return observation, 0.0, done, info
+                return observation, transition_reward, done, info
                     
             elif event_type == 'passenger_arrival':
                 # 乘客到达
                 passenger = self.passenger_generator.get_next_passenger()
+                event_profit_before = self.episode_reward
                 decision_state, need_decision = self._handle_passenger_arrival(passenger)
+                transition_reward += time_discount(self.beta_per_second, self.current_time - start_time) * (
+                    self.episode_reward - event_profit_before)
                 
                 if need_decision:
                     # 需要决策
                     done = False
                     self.current_pre_state = decision_state
                     observation = self._get_observation(decision_state)
-                    info = self._get_info()
-                    return observation, 0.0, done, info
+                    info = self._transition_info(start_time, reward_before)
+                    return observation, transition_reward, done, info
                 # 否则继续处理下一个事件
                 
             elif event_type == 'vehicle_arrival':
                 # 车辆到达
                 car = self.network.pop_arrival_queue()
+                event_profit_before = self.episode_reward
                 decision_state, need_decision = self._handle_vehicle_arrival(car)
+                transition_reward += time_discount(self.beta_per_second, self.current_time - start_time) * (
+                    self.episode_reward - event_profit_before)
                 
                 if need_decision:
                     # 需要决策
                     done = False
                     self.current_pre_state = decision_state
                     observation = self._get_observation(decision_state)
-                    info = self._get_info()
-                    return observation, 0.0, done, info
+                    info = self._transition_info(start_time, reward_before)
+                    return observation, transition_reward, done, info
                 # 否则继续处理下一个事件
             else:
                 # 不应该到达这里，但为了安全起见
                 self.logger.warning(f"未知的事件类型 '{event_type}'，结束episode")
                 done = True
                 observation = self._get_observation(None)
-                info = self._get_info()
-                return observation, 0.0, done, info
+                info = self._transition_info(start_time, reward_before)
+                return observation, transition_reward, done, info
         
     def _get_observation(self, decision_state: Optional[PreDecisionState]) -> np.ndarray:
         """获取观察（决策前状态向量）"""
         if decision_state is None:
             # 如果没有决策状态，返回零向量
-            return np.zeros(self.observation_space.shape, dtype=np.float32)
+            return np.zeros((self.pre_state_dim,), dtype=np.float32)
         else:
             return decision_state.get_state_vector(self.network)
     
@@ -1937,8 +2436,8 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         total_same_od = self.passenger_generator.generation_stats.get('same_origin_destination_count', 0)
         same_od_stats = {
             'same_od_generated': total_same_od,
-            'same_od_served': 0,  # 这个需要额外跟踪，这里暂时为0
-            'same_od_rejected': 0  # 这个需要额外跟踪，这里暂时为0
+            'same_od_served': self.episode_same_od_served,
+            'same_od_rejected': self.episode_same_od_rejected,
         }
         
         # 获取NHPP生成器的统计
@@ -1948,6 +2447,8 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             'current_time': self.current_time,
             'episode_step': self.episode_step,
             'episode_reward': self.episode_reward,
+            'episode_discounted_profit': self.episode_discounted_profit,
+            'beta_per_second': self.beta_per_second,
             'episode_revenue': self.episode_revenue,
             'episode_cost': self.episode_cost,
             'episode_served': self.episode_served,
@@ -1968,10 +2469,12 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             observation: 初始观察
         """
         # 重置网络
+        self._invalidate_action_cache()
         self.network.reset()
         
         # 重置NHPP乘客生成器（生成新的NHPP乘客）
         self.passenger_generator.reset()
+        self.passenger_generator.utility_choice.revenue_calculator = self.network.revenue_calculator
         self.passenger_generator.generate_nhpp_passengers_fast()
         
         # 重置状态变量
@@ -1981,10 +2484,14 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         self.current_vehicle_completion = None
         self.episode_step = 0
         self.episode_reward = 0.0
+        self.episode_discounted_profit = 0.0
         self.episode_revenue = 0.0
         self.episode_cost = 0.0
         self.episode_served = 0
         self.episode_rejected = 0
+        self.episode_same_od_served = 0
+        self.episode_same_od_rejected = 0
+        self._reset_passenger_plot_stats()
         self.current_experience = None
         
         # 将重置信息记录到日志
@@ -2057,21 +2564,44 @@ class EfficientNHPPRideHailingEnv(gym.Env):
         """
         if self.current_pre_state is None:
             return []
+
+        if (self._action_evals_cache is not None
+                and self._action_cache_state is self.current_pre_state
+                and self._action_cache_time == self.current_time):
+            return list(self._action_evals_cache)
         
         action_evals = []
+        vehicle_records = self.network.in_transit_vehicle_records(self.current_time)
+        # Counts are integer fleet counts. Within float32's exact integer range,
+        # copying one baseline and applying the same two count changes is exact.
+        base_vehicle_vector = (self.network.get_vehicle_distribution_vector()
+                               if self.network.total_cars < 2**24 else None)
         
         if self.current_pre_state.state_type == DecisionType.DISPATCHING:
             # 派单决策：评估派快车和派专车
             origin, destination = self.current_pre_state.passenger_info
+            travel_time_seconds = self.current_pre_state.passenger_travel_time_seconds
+            if travel_time_seconds is None:
+                # 兼容调用方直接构造的派单状态，并保留首次抽样结果。
+                travel_time_seconds = self.network.get_travel_time(origin, destination)
+                self.current_pre_state.passenger_travel_time_seconds = travel_time_seconds
             
             # 评估派快车
             if self.network.has_idle_vehicles_at_node(origin, "E"):
-                action_eval = self.network.evaluate_dispatching_action(origin, destination, "E")
+                action_eval = self.network.evaluate_dispatching_action(
+                    origin, destination, "E", travel_time_seconds,
+                    current_time=self.current_time, vehicle_records=vehicle_records,
+                    base_vehicle_vector=base_vehicle_vector,
+                )
                 action_evals.append(action_eval)
             
             # 评估派专车
             if self.network.has_idle_vehicles_at_node(origin, "P"):
-                action_eval = self.network.evaluate_dispatching_action(origin, destination, "P")
+                action_eval = self.network.evaluate_dispatching_action(
+                    origin, destination, "P", travel_time_seconds,
+                    current_time=self.current_time, vehicle_records=vehicle_records,
+                    base_vehicle_vector=base_vehicle_vector,
+                )
                 action_evals.append(action_eval)
         
         else:  # REBALANCING
@@ -2081,10 +2611,15 @@ class EfficientNHPPRideHailingEnv(gym.Env):
             if self.network.has_idle_vehicles_at_node(zone, vehicle_type):
                 # 评估所有可能的区域（包括zone自身）
                 for destination in range(self.n_nodes):
-                    action_eval = self.network.evaluate_rebalancing_action(zone, destination, vehicle_type)
+                    action_eval = self.network.evaluate_rebalancing_action(
+                        zone, destination, vehicle_type, current_time=self.current_time,
+                        vehicle_records=vehicle_records, base_vehicle_vector=base_vehicle_vector)
                     action_evals.append(action_eval)
         
-        return action_evals
+        self._action_evals_cache = tuple(action_evals)
+        self._action_cache_state = self.current_pre_state
+        self._action_cache_time = self.current_time
+        return list(self._action_evals_cache)
     
     def get_current_pre_state(self) -> Optional[PreDecisionState]:
         """获取当前的决策前状态"""
@@ -2105,73 +2640,133 @@ import torch.optim as optim
 from collections import deque, namedtuple
 import random
 import numpy as np
-import wandb
 
 # ========== 1. 神经网络定义 ==========
 
+@dataclass
+class PostStateBatch:
+    """无补齐的批次：所有车辆行连接起来，group_indices标明所属样本和目的地。"""
+    vehicle_counts: torch.Tensor
+    clocks: torch.Tensor
+    vehicles: torch.Tensor
+    group_indices: torch.Tensor
+    n_nodes: int
+    vehicle_mask: Optional[torch.Tensor] = None  # Static GPU workspace only; inactive slots contribute zero.
+
+    @classmethod
+    def from_states(cls, states: List[PostDecisionState], device="cpu"):
+        if not states or any(not isinstance(state, PostDecisionState) for state in states):
+            raise ValueError("网络需要非空的逐车PostDecisionState列表，不能混用旧版扁平向量")
+        n_nodes = len(states[0].in_transit_by_destination)
+        if any(len(state.in_transit_by_destination) != n_nodes for state in states):
+            raise ValueError("同一批次的区域数必须一致")
+        group_sizes = np.array([[len(group) for group in state.in_transit_by_destination]
+                                for state in states], dtype=np.int64)
+        vehicle_rows = np.concatenate([state._vehicle_rows for state in states], axis=0)
+        horizons = np.array([state.horizon_seconds for state in states], dtype=np.float32)
+        if np.all(horizons == horizons[0]):
+            vehicle_rows[:, 2] /= horizons[0]
+        else:
+            vehicle_rows[:, 2] /= np.repeat(horizons, group_sizes.sum(axis=1))
+        group_indices = np.repeat(np.arange(len(states) * n_nodes, dtype=np.int64), group_sizes.ravel())
+        return cls(
+            torch.as_tensor(np.stack([s.vehicle_distribution_vector for s in states]), device=device),
+            torch.as_tensor(np.stack([s.clock_features for s in states]), device=device),
+            torch.as_tensor(vehicle_rows, device=device),
+            torch.as_tensor(group_indices, dtype=torch.long, device=device), n_nodes)
+
+
 class PostDecisionValueNetwork(nn.Module):
-    """决策后状态价值网络 V_θ(S^a)
-    
-    改进：
-    - 输入端添加 LayerNorm 做状态归一化
-    - 输出层使用 xavier_uniform_ 初始化（无激活函数）
-    """
-    
-    def __init__(self, input_dim: int, hidden_dims: List[int] = [256, 256, 128]):
+    """逐车共享MLP -> 目的地区域内求和 -> 与数量及倒计时拼接 -> 后状态价值。"""
+    def __init__(self, input_dim: int, hidden_dims: Tuple[int, ...] = (256, 256, 256, 128),
+                 *, vehicle_count_dim: int, n_nodes: int, vehicle_embedding_dim: int = 16):
         super(PostDecisionValueNetwork, self).__init__()
-        
-        # 输入归一化层
-        self.input_norm = nn.LayerNorm(input_dim)
-        
-        # 构建网络层
-        self.layers = nn.ModuleList()
-        self.layers.append(nn.Linear(input_dim, hidden_dims[0]))
+        self.input_dim = input_dim
+        self.vehicle_count_dim = vehicle_count_dim
+        self.n_nodes = n_nodes
+        self.vehicle_embedding_dim = vehicle_embedding_dim
+        if input_dim != vehicle_count_dim + 1 + n_nodes*vehicle_embedding_dim:
+            raise ValueError("逐车编码后的价值网络维度不匹配")
+        self.input_norm = nn.LayerNorm(vehicle_count_dim)
+        self.vehicle_encoder = nn.Sequential(nn.Linear(3, 32), nn.ReLU(),
+                                             nn.Linear(32, vehicle_embedding_dim), nn.ReLU())
+        self.layers = nn.ModuleList([nn.Linear(input_dim, hidden_dims[0])])
         for i in range(1, len(hidden_dims)):
             self.layers.append(nn.Linear(hidden_dims[i-1], hidden_dims[i]))
-        
-        # 输出层
         self.output_layer = nn.Linear(hidden_dims[-1], 1)
-        
-        # 激活函数
         self.activation = nn.ReLU()
-        
-        # 初始化权重
         self._initialize_weights()
-    
+
     def _initialize_weights(self):
-        """初始化网络权重"""
-        for layer in self.layers:
+        for layer in list(self.layers) + list(self.vehicle_encoder):
             if isinstance(layer, nn.Linear):
                 nn.init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
                 nn.init.constant_(layer.bias, 0.0)
-        
-        # 输出层使用 xavier（无激活函数）
         nn.init.xavier_uniform_(self.output_layer.weight)
         nn.init.constant_(self.output_layer.bias, 0.0)
-    
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # 输入归一化
-        x = self.input_norm(x)
-        
-        # 隐藏层
+
+    def encode_vehicles(self, batch: PostStateBatch) -> torch.Tensor:
+        if batch.n_nodes != self.n_nodes:
+            raise ValueError("批次区域数与网络不符")
+        batch_size = batch.vehicle_counts.shape[0]
+        pooled = batch.vehicle_counts.new_zeros((batch_size*self.n_nodes, self.vehicle_embedding_dim))
+        if batch.vehicles.shape[0]:
+            encoded = self.vehicle_encoder(batch.vehicles)
+            if batch.vehicle_mask is not None:
+                encoded = encoded * batch.vehicle_mask.unsqueeze(1)
+            pooled.index_add_(0, batch.group_indices, encoded)
+        return pooled.reshape(batch_size, self.n_nodes*self.vehicle_embedding_dim)
+
+    def forward(self, batch: PostStateBatch) -> torch.Tensor:
+        if not isinstance(batch, PostStateBatch):
+            raise ValueError("逐车网络需要PostStateBatch，旧版379维等扁平输入不兼容")
+        if batch.vehicle_counts.shape[1] != self.vehicle_count_dim:
+            raise ValueError("车辆数量块维度与网络不符")
+        x = torch.cat((self.input_norm(batch.vehicle_counts), batch.clocks,
+                       self.encode_vehicles(batch)), dim=-1)
         for layer in self.layers:
             x = self.activation(layer(x))
-        
-        # 输出层（无激活函数）
-        x = self.output_layer(x)
-        return x
+        return self.output_layer(x)
 
 # ========== 2. 经验回放缓冲区 ==========
 
 class ReplayBuffer:
     """经验回放缓冲区"""
     
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, prepare_raw: bool = False):
         self.buffer = deque(maxlen=capacity)
+        self.prepare_raw = prepare_raw
+        self._prepared = {}
+        self.generation = 0
+        self.last_added = self.last_evicted = None
+
+    def prepared_for(self, experience):
+        runtime = _vehicle_runtime()
+        key = id(experience)
+        prepared = self._prepared.get(key)
+        if prepared is None or prepared.signature != runtime.signature(experience):
+            prepared = runtime.prepare_experience(experience)
+            self._prepared[key] = prepared
+        return prepared
     
     def add(self, experience: Experience):
-        """添加经验到缓冲区"""
-        self.buffer.append(experience)
+        """回放保存逐车原始快照；学习时按当前网络重新编码，不缓存旧的神经特征。"""
+        next_evals = None
+        if experience.next_action_evals is not None:
+            next_evals = [(float(reward), state._copy_validated())
+                          for reward, state in experience.next_action_evals]
+        owned = Experience(post_state=experience.post_state._copy_validated(),
+                           elapsed_seconds=experience.elapsed_seconds,
+                           transition_reward=float(experience.transition_reward),
+                           next_action_evals=next_evals, done=bool(experience.done))
+        prepared = _vehicle_runtime().prepare_experience(owned) if self.prepare_raw else None
+        evicted = self.buffer[0] if len(self.buffer) == self.buffer.maxlen else None
+        self.buffer.append(owned)
+        if evicted is not None:
+            self._prepared.pop(id(evicted), None)
+        if prepared is not None:
+            self._prepared[id(owned)] = prepared
+        self.last_added, self.last_evicted = owned, evicted
     
     def sample(self, batch_size: int) -> List[Experience]:
         if len(self.buffer) < batch_size:
@@ -2183,25 +2778,261 @@ class ReplayBuffer:
     
     def clear(self):
         self.buffer.clear()
+        self._prepared.clear()
+        self.last_added = self.last_evicted = None
+        self.generation += 1
 
 # ========== 3. 神经网络ADP智能体 ==========
 
-class NeuralADPAgent:
-    """基于神经网络的近似动态规划智能体 (Double DQN)
+class _PinnedTensorPack:
+    """One aligned pinned byte buffer and one device copy for mixed-dtype inputs."""
+    def __init__(self, fields, device):
+        offsets = []
+        offset = 0
+        for name, shape, dtype in fields:
+            width = torch.empty((), dtype=dtype).element_size()
+            offset = (offset + width - 1) // width * width
+            size = math.prod(shape) * width
+            offsets.append((name, shape, dtype, offset, size))
+            offset += size
+        self.host = torch.empty(offset, dtype=torch.uint8, pin_memory=True)
+        self.device = torch.empty(offset, dtype=torch.uint8, device=device)
+        self.arrays, self.tensors = {}, {}
+        for name, shape, dtype, start, size in offsets:
+            self.arrays[name] = self.host[start:start+size].view(dtype).reshape(shape).numpy()
+            self.tensors[name] = self.device[start:start+size].view(dtype).reshape(shape)
 
-    关键特性：
-    1. Double DQN: 用当前网络选择动作，用目标网络评估价值（减少过估计）
-    2. learn() 完全基于存储数据计算 TD 目标（不再依赖当前环境状态）
-    3. ε 衰减移到 decay_epsilon() 由 Trainer 在每个决策步调用
-    4. 使用 MSE Loss
+    def copy(self):
+        self.device.copy_(self.host, non_blocking=True)
+
+
+class _CUDAVehicleADP:
+    """GPU execution for the existing target-network-max ADP with ragged vehicle sets.
+
+    Spare workspace rows are masked out of the sum and gradients; no real vehicle
+    is truncated or binned. Empty current sets skip the encoder so Adam continues
+    to distinguish absent encoder gradients from zero gradients.
     """
+    def __init__(self, agent):
+        self.agent = agent
+        self.device = torch.device(agent.device)
+        self.use_graph = agent.cuda_graphs
+        self.graph = None
+        self.capture_attempted = False
+        self.capture_count = 0
+        self.fallback_reason = None
+        self.key = None
+        self.inference_cache = {}
+        self.inference_capture_count = 0
 
+    @staticmethod
+    def _capacity(rows):
+        return 0 if rows == 0 else 1 << (rows - 1).bit_length()
+
+    def _fields(self, prefix, size, rows):
+        d = self.agent.env.feature_spec.vehicle_count_dim
+        return [(prefix+'counts', (size, d), torch.float32),
+                (prefix+'clocks', (size, 1), torch.float32),
+                (prefix+'vehicles', (rows, 3), torch.float32),
+                (prefix+'groups', (rows,), torch.int64),
+                (prefix+'mask', (rows,), torch.float32)]
+
+    def _batch(self, pack, prefix, empty=False):
+        t = pack.tensors
+        rows = 0 if empty else t[prefix+'vehicles'].shape[0]
+        return PostStateBatch(t[prefix+'counts'], t[prefix+'clocks'],
+            t[prefix+'vehicles'][:rows], t[prefix+'groups'][:rows],
+            self.agent.env.n_nodes, t[prefix+'mask'][:rows])
+
+    def _pack_states(self, pack, prefix, states, slots):
+        a = pack.arrays
+        a[prefix+'counts'].fill(0)
+        a[prefix+'clocks'].fill(0)
+        a[prefix+'mask'].fill(0)
+        a[prefix+'vehicles'].fill(0)
+        capacity = len(a[prefix+'groups'])
+        groups = len(a[prefix+'counts']) * self.agent.env.n_nodes
+        # Spread inactive zero additions instead of contending on one pooling index.
+        a[prefix+'groups'][:] = np.arange(capacity, dtype=np.int64) % groups
+        if not states:
+            return
+        batch = PostStateBatch.from_states(states, 'cpu')
+        a[prefix+'counts'][slots] = batch.vehicle_counts.numpy()
+        a[prefix+'clocks'][slots] = batch.clocks.numpy()
+        rows = len(batch.vehicles)
+        a[prefix+'vehicles'][:rows] = batch.vehicles.numpy()
+        indices = batch.group_indices.numpy()
+        n = self.agent.env.n_nodes
+        a[prefix+'groups'][:rows] = slots[indices // n] * n + indices % n
+        a[prefix+'mask'][:rows] = 1
+
+    def _allocate(self, key):
+        actions, current_rows, next_rows, empty, has_next = key
+        b = self.agent.batch_size
+        fields = self._fields('s_', b, current_rows) + self._fields('n_', b*actions, next_rows)
+        fields += [('rewards', (b, actions), torch.float32),
+                   ('transitions', (b,), torch.float32), ('counts', (b,), torch.float32),
+                   ('discounts', (b,), torch.float32)]
+        self.pack = _PinnedTensorPack(fields, self.device)
+        self.current_batch = self._batch(self.pack, 's_', empty)
+        self.next_batch = self._batch(self.pack, 'n_')
+        self.columns = torch.arange(actions, device=self.device).unsqueeze(0)
+        self.key = key
+        self.graph = None
+        self.capture_attempted = False
+
+    def _step(self):
+        agent = self.agent
+        t = self.pack.tensors
+        with torch.no_grad():
+            if self.key[-1]:
+                values = agent.target_network(self.next_batch).view(agent.batch_size, self.key[0])
+                q = (values + t['rewards']).masked_fill(self.columns >= t['counts'].unsqueeze(1), -torch.inf)
+                continuation = q.max(dim=1).values
+                targets = torch.where(t['counts'] > 0,
+                    t['transitions'] + t['discounts'] * continuation, t['transitions'])
+            else:
+                targets = t['transitions']
+            self.targets = targets.unsqueeze(1)
+        predicted = agent.value_network(self.current_batch)
+        loss = F.smooth_l1_loss(predicted, self.targets, beta=agent.smooth_l1_beta)
+        agent.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(agent.value_network.parameters(), max_norm=agent.grad_clip_norm)
+        agent.optimizer.step()
+        self.loss = loss.detach()  # Retain the graph output storage without retaining autograd nodes.
+
+    def _capture(self):
+        # Warm-up and capture execute optimizer steps. Restore both parameters and Adam
+        # moments/step tensors before the first real replay, including on failed capture.
+        agent = self.agent
+        parameters = list(agent.value_network.parameters())
+        saved_parameters = [p.detach().clone() for p in parameters]
+        saved_state = {p: {k: v.clone() if torch.is_tensor(v) else v
+                           for k, v in agent.optimizer.state.get(p, {}).items()}
+                       for p in parameters}
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        self.capture_attempted = True
+        try:
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    self._step()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                self._step()
+            self.graph = graph
+            self.capture_count += 1
+        except RuntimeError as error:
+            self.graph = None
+            self.use_graph = False
+            self.fallback_reason = str(error)
+            agent.logger.warning(f"CUDA Graph 不可用，使用 CUDA eager 更新: {error}")
+        finally:
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+            with torch.no_grad():
+                for parameter, saved in zip(parameters, saved_parameters):
+                    parameter.copy_(saved)
+                    for key, value in agent.optimizer.state.get(parameter, {}).items():
+                        if torch.is_tensor(value):
+                            if key in saved_state[parameter]:
+                                value.copy_(saved_state[parameter][key])
+                            else:
+                                value.zero_()
+
+
+    def run(self, batch):
+        required = max((len(exp.next_action_evals) for exp in batch
+                        if not exp.done and exp.next_action_evals), default=0)
+        actions = max(2, self.agent.env.n_nodes, required, self.key[0] if self.key else 0)
+        next_states, slots = [], []
+        for row, exp in enumerate(batch):
+            if not exp.done and exp.next_action_evals:
+                next_states.extend(state for _, state in exp.next_action_evals)
+                slots.extend(range(row*actions, row*actions + len(exp.next_action_evals)))
+        current_states = [exp.post_state for exp in batch]
+        current_rows = sum(s.n_in_transit for s in current_states)
+        next_rows = sum(s.n_in_transit for s in next_states)
+        key = (actions, max(self._capacity(current_rows), self.key[1] if self.key else 0),
+               max(self._capacity(next_rows), self.key[2] if self.key else 0),
+               current_rows == 0, bool(next_states))
+        if key != self.key:
+            self._allocate(key)
+        self._pack_states(self.pack, 's_', current_states, np.arange(len(batch)))
+        self._pack_states(self.pack, 'n_', next_states, np.asarray(slots, dtype=np.int64))
+        a = self.pack.arrays
+        a['rewards'].fill(0)
+        a['counts'].fill(0)
+        for row, exp in enumerate(batch):
+            a['transitions'][row] = self.agent._scale_reward(exp.transition_reward)
+            a['discounts'][row] = self.agent.discount_factor(exp.elapsed_seconds)
+            if not exp.done and exp.next_action_evals:
+                count = len(exp.next_action_evals)
+                a['counts'][row] = count
+                a['rewards'][row, :count] = [self.agent._scale_reward(r) for r, _ in exp.next_action_evals]
+        self.pack.copy()
+        if self.use_graph and not self.capture_attempted:
+            self._capture()
+        if self.graph is None:
+            self._step()
+        else:
+            self.graph.replay()
+        return self.loss.item()
+
+    @torch.no_grad()
+    def values(self, states):
+        count = len(states)
+        rows = sum(s.n_in_transit for s in states)
+        entry = self.inference_cache.get(count)
+        if entry is None or rows > entry['capacity']:
+            capacity = self._capacity(rows)
+            pack = _PinnedTensorPack(self._fields('v_', count, capacity), self.device)
+            entry = dict(pack=pack, capacity=capacity, graph=None, attempted=False)
+            entry['batch'] = self._batch(pack, 'v_')
+            self.inference_cache[count] = entry
+        self._pack_states(entry['pack'], 'v_', states, np.arange(count))
+        entry['pack'].copy()
+        if self.use_graph and not entry['attempted']:
+            entry['attempted'] = True
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            try:
+                with torch.cuda.stream(stream):
+                    for _ in range(2):
+                        self.agent.value_network(entry['batch'])
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    entry['output'] = self.agent.value_network(entry['batch']).squeeze(-1)
+                entry['graph'] = graph
+                self.inference_capture_count += 1
+            except RuntimeError as error:
+                self.agent.logger.warning('逐车推理图不可用，使用 eager CUDA: %s', error)
+            finally:
+                torch.cuda.current_stream(self.device).wait_stream(stream)
+        if entry['graph'] is not None:
+            entry['graph'].replay()
+        else:
+            entry['output'] = self.agent.value_network(entry['batch']).squeeze(-1)
+        return entry['output'].cpu().numpy()
+
+
+class NeuralADPAgent:
+    """基于神经网络的近似动态规划智能体
+
+    动作评分仍为 R_inst + V(post_state)，动作前后处于同一时刻。
+    TD 自举项按经验内的实际秒数折现；区间利润由环境预先折现到同一时刻。
+    CPU、CUDA eager/graph、共享编码与 GPU 驻留回放均使用相同目标。
+    """
+    
+    # 奖励缩放因子
+    REWARD_SCALE = 1.0
+    
     def __init__(self, 
                  post_state_dim: int,
                  pre_state_dim: int,
                  env: DualServiceRideHailingEnv,
                  learning_rate: float = 3e-4,
-                 gamma: float = 0.99,
+                 beta_per_second: Optional[float] = None,
                  epsilon_start: float = 1.0,
                  epsilon_end: float = 0.01,
                  epsilon_decay: float = 0.995,
@@ -2210,11 +3041,37 @@ class NeuralADPAgent:
                  target_update_freq: int = 100,
                  tau: float = 0.005,
                  device: str = "cuda" if torch.cuda.is_available() else "cpu",
-                 wandb_config: dict = None):
+                 cuda_graphs: bool = True,
+                 hidden_dims: Tuple[int, ...] = (256, 256, 256, 128),
+                 shared_vehicle_encoding: bool = True,
+                 gpu_replay: bool = True,
+                 gpu_replay_memory_mb: float = 2048,
+                 smooth_l1_beta: float = 500.0,
+                 grad_clip_norm: float = 1.0):
+        self.smooth_l1_beta = float(smooth_l1_beta)
+        self.grad_clip_norm = float(grad_clip_norm)
+        if not hidden_dims or any(not isinstance(v, int) or isinstance(v, bool) or v < 1 for v in hidden_dims):
+            raise ValueError('hidden_dims must contain positive integer layer widths')
+        if not math.isfinite(gpu_replay_memory_mb) or gpu_replay_memory_mb < 0:
+            raise ValueError('gpu_replay_memory_mb must be finite and nonnegative')
+        self.hidden_dims = tuple(hidden_dims)
+        self.architecture_tag = 'h' + 'x'.join(map(str, self.hidden_dims))
+        self.shared_vehicle_encoding = bool(shared_vehicle_encoding)
+        self.gpu_replay = bool(gpu_replay)
+        self.gpu_replay_memory_mb = float(gpu_replay_memory_mb)
         self.post_state_dim = post_state_dim
         self.pre_state_dim = pre_state_dim
         self.env = env
-        self.gamma = gamma
+        if post_state_dim != env.feature_spec.input_dim:
+            raise ValueError(f"当前后状态编码需要 {env.feature_spec.input_dim} 维，不能使用 {post_state_dim} 维")
+        self.feature_metadata = env.feature_spec.metadata()
+        self.beta_per_second = _validate_beta(env.beta_per_second if beta_per_second is None else beta_per_second)
+        if self.beta_per_second != env.beta_per_second:
+            raise ValueError("智能体与环境的 beta_per_second 必须相同，以一致地折现区间利润和下一决策价值")
+        self.discount_spec = discount_metadata(self.beta_per_second)
+        self.discount_tag = f"beta{self.beta_per_second:.12g}s"
+        self.objective = ("finite_horizon_total_profit" if self.beta_per_second == 0.0
+                          else "finite_horizon_time_discounted_profit")
         self.epsilon = epsilon_start
         self.epsilon_end = epsilon_end
         self.epsilon_decay = epsilon_decay
@@ -2222,21 +3079,32 @@ class NeuralADPAgent:
         self.target_update_freq = target_update_freq
         self.tau = tau
         self.device = device
+        self.cuda_graphs = cuda_graphs and torch.device(device).type == "cuda"
+        self._train_loss_sum = 0.0
+        self._train_log_count = 0
+        self._cuda_updater = None
         
         self.logger = logging.getLogger('agent')
         self.summary_logger = logging.getLogger('summary')
         
         # 初始化网络
-        self.value_network = PostDecisionValueNetwork(post_state_dim).to(device)
-        self.target_network = PostDecisionValueNetwork(post_state_dim).to(device)
+        self.value_network = PostDecisionValueNetwork(
+            post_state_dim, hidden_dims=self.hidden_dims, vehicle_count_dim=env.feature_spec.vehicle_count_dim,
+            n_nodes=env.n_nodes, vehicle_embedding_dim=env.feature_spec.vehicle_embedding_dim).to(device)
+        self.target_network = PostDecisionValueNetwork(
+            post_state_dim, hidden_dims=self.hidden_dims, vehicle_count_dim=env.feature_spec.vehicle_count_dim,
+            n_nodes=env.n_nodes, vehicle_embedding_dim=env.feature_spec.vehicle_embedding_dim).to(device)
         self.target_network.load_state_dict(self.value_network.state_dict())
         self.target_network.eval()
         
         # 优化器
-        self.optimizer = optim.Adam(self.value_network.parameters(), lr=learning_rate)
+        options = ({"fused": True, "capturable": self.cuda_graphs}
+                   if torch.device(device).type == "cuda" else {})
+        self.optimizer = optim.Adam(self.value_network.parameters(), lr=learning_rate, **options)
         
         # 经验回放缓冲区
-        self.replay_buffer = ReplayBuffer(buffer_capacity)
+        self.replay_buffer = ReplayBuffer(buffer_capacity, prepare_raw=(
+            self.shared_vehicle_encoding and torch.device(device).type == 'cuda'))
         
         # 训练计数器 — 对应算法中的 C_update
         self.update_counter = 0
@@ -2245,7 +3113,30 @@ class NeuralADPAgent:
         
         self.logger.info(f"智能体初始化完成，设备: {device}")
         self.summary_logger.info(f"智能体初始化: 状态维度(前{pre_state_dim}/后{post_state_dim}), 设备:{device}")
+        self.logger.info("训练目标: %s, beta=%.12g /s, gamma(60s)=%.8f",
+                         self.objective, self.beta_per_second, self.discount_factor(60.0))
+        self.logger.info('价值网络: %s -> %s -> 1', post_state_dim, ' -> '.join(map(str, self.hidden_dims)))
+        self.summary_logger.info(f"PyTorch: {torch.__version__}, CUDA runtime: {torch.version.cuda}")
+        if torch.device(device).type == "cuda":
+            self.summary_logger.info(f"GPU: {torch.cuda.get_device_name(device)}")
+            self.summary_logger.info(f"CUDA Graph: {self.cuda_graphs}, fused Adam: True")
 
+    def _cuda_engine(self):
+        if self._cuda_updater is None:
+            if self.shared_vehicle_encoding:
+                self._cuda_updater = _vehicle_runtime().create_engine(
+                    self, PostStateBatch, _PinnedTensorPack, _CUDAVehicleADP)
+            else:
+                self._cuda_updater = _CUDAVehicleADP(self)
+        return self._cuda_updater
+    
+    def discount_factor(self, elapsed_seconds: float) -> float:
+        return time_discount(self.beta_per_second, elapsed_seconds)
+
+    def _scale_reward(self, reward: float) -> float:
+        """奖励缩放"""
+        return reward / self.REWARD_SCALE
+    
     def select_action(self, current_pre_state: PreDecisionState) -> Tuple[Any, ActionEvaluation, Dict[Any, float]]:
         """
         选择动作（ε-greedy策略） - Algorithm 1 第5-11行
@@ -2263,130 +3154,96 @@ class NeuralADPAgent:
         # 批量计算所有动作的 Q̂ 值
         post_state_vectors = []
         for ae in action_evals:
-            post_state_vectors.append(ae.post_decision_state.get_state_vector())
+            post_state_vectors.append(ae.post_decision_state)
         
-        batch_tensor = torch.FloatTensor(np.array(post_state_vectors)).to(self.device)
-        
-        with torch.no_grad():
-            values = self.value_network(batch_tensor).squeeze(-1).cpu().numpy()
+        if torch.device(self.device).type == "cuda":
+            values = self._cuda_engine().values(post_state_vectors)
+        else:
+            batch_tensor = PostStateBatch.from_states(post_state_vectors, self.device)
+            with torch.no_grad():
+                values = self.value_network(batch_tensor).squeeze(-1).cpu().numpy()
         
         all_q_values = {}
         for i, ae in enumerate(action_evals):
             # Q̂(S_t, a) = R_inst(S_t, a) + V_θ(S_t^a)  — 无 γ
-            q = ae.estimated_immediate_reward + values[i]
+            q = self._scale_reward(ae.estimated_immediate_reward) + values[i]
             all_q_values[ae.action] = q
         
         # ε-greedy
         if random.random() < self.epsilon:
             selected_action_eval = random.choice(action_evals)
-            self.logger.debug(f"探索: 随机选择动作 {selected_action_eval.action}")
+            self.logger.debug("探索: 随机选择动作 %s", selected_action_eval.action)
         else:
             max_q = max(all_q_values.values())
             max_actions = [a for a, q in all_q_values.items() if q == max_q]
             selected_action_id = random.choice(max_actions)
             selected_action_eval = next(ae for ae in action_evals if ae.action == selected_action_id)
-            self.logger.debug(f"利用: 选择动作 {selected_action_id}, Q={max_q:.4f}")
+            self.logger.debug("利用: 选择动作 %s, Q=%.4f", selected_action_id, max_q)
         
         return selected_action_eval.action, selected_action_eval, all_q_values
     
     def store_experience(self, experience: Experience):
-        """存储经验到回放缓冲区 — Algorithm 1 第14行"""
+        """仅接收当前逐车状态格式，拒绝旧均值向量经验。"""
+        states = [experience.post_state]
+        states.extend(state for _, state in (experience.next_action_evals or []))
+        if any(not isinstance(state, PostDecisionState)
+               or len(state.in_transit_by_destination) != self.env.n_nodes
+               or state.vehicle_distribution_vector.shape != (self.env.feature_spec.vehicle_count_dim,)
+               or state.horizon_seconds != self.env.feature_spec.horizon_seconds for state in states):
+            raise ValueError("经验格式与当前逐车网络不符")
         self.replay_buffer.add(experience)
+        if self._cuda_updater is not None and hasattr(self._cuda_updater, 'on_insert'):
+            self._cuda_updater.on_insert(self.replay_buffer.last_added, self.replay_buffer.last_evicted)
     
     def learn(self) -> Optional[float]:
-        """
-        从经验回放缓冲区学习 — Algorithm 1 第16-28行 (Double DQN)
-
-        Double DQN 核心思想：
-        - 用当前网络（value_network）选择最优动作 a* = argmax_a'[R_inst + V_θ(S'^{a'})]
-        - 用目标网络（target_network）评估该动作的价值 V_{θ⁻}(S'^{a*})
-        - TD 目标：y_i = r_trans + γ * [R_inst(a*) + V_{θ⁻}(S'^{a*})]
-        - 使用 MSE Loss
-        """
+        """y = U_beta + exp(-beta * elapsed_seconds) * (1-done) * max_a(R_inst + V_target)。"""
         if len(self.replay_buffer) < self.batch_size:
             return None
-
         batch = self.replay_buffer.sample(self.batch_size)
-
-        # 准备训练数据
-        post_state_vectors = []
-        target_values = []
-
+        if torch.device(self.device).type == "cuda":
+            return self._complete_learning_update(self._cuda_engine().run(batch))
+        # 同一批次的下一候选一次编码，避免逐经验重复调用车辆编码器。
+        all_next_states = []
+        slices = []
         for exp in batch:
-            post_state_vectors.append(exp.post_state.get_state_vector())
-
-            if exp.done or exp.next_action_evals is None or len(exp.next_action_evals) == 0:
-                # 终止状态：y_i = r_i^trans
-                y_i = exp.transition_reward
-            else:
-                # 准备下一状态所有可行动作的数据
-                next_post_vecs = []
-                next_inst_rewards = []
-                for (r_inst, post_vec) in exp.next_action_evals:
-                    next_inst_rewards.append(r_inst)
-                    next_post_vecs.append(post_vec)
-
-                next_batch = torch.FloatTensor(np.array(next_post_vecs)).to(self.device)
-
-                with torch.no_grad():
-                    # Double DQN: 用当前网络选择动作
-                    current_values = self.value_network(next_batch).squeeze(-1).cpu().numpy()
-                    q_values_current = [r_s + v for r_s, v in zip(next_inst_rewards, current_values)]
-                    best_action_idx = int(np.argmax(q_values_current))
-
-                    # Double DQN: 用目标网络评估该动作的价值
-                    target_values_net = self.target_network(next_batch).squeeze(-1).cpu().numpy()
-                    max_next_q = next_inst_rewards[best_action_idx] + target_values_net[best_action_idx]
-
-                # y_i = r_trans + γ * max_next_q
-                y_i = exp.transition_reward + self.gamma * max_next_q
-
-            target_values.append(y_i)
-        
-        # 转换为张量
-        post_state_tensor = torch.FloatTensor(np.array(post_state_vectors)).to(self.device)
-        target_tensor = torch.FloatTensor(target_values).unsqueeze(1).to(self.device)
-
-        # 前向传播
+            start = len(all_next_states)
+            if not exp.done and exp.next_action_evals:
+                all_next_states.extend(state for _, state in exp.next_action_evals)
+            slices.append((start, len(all_next_states)))
+        if all_next_states:
+            with torch.no_grad():
+                next_values = self.target_network(PostStateBatch.from_states(
+                    all_next_states, self.device)).squeeze(-1).cpu().numpy()
+        else:
+            next_values = np.empty(0, dtype=np.float32)
+        target_values = []
+        for exp, (start, end) in zip(batch, slices):
+            target = self._scale_reward(exp.transition_reward)
+            if end > start:
+                max_next_q = max(self._scale_reward(reward) + value
+                                 for (reward, _), value in zip(exp.next_action_evals, next_values[start:end]))
+                target += self.discount_factor(exp.elapsed_seconds) * max_next_q
+            target_values.append(target)
+        post_state_tensor = PostStateBatch.from_states([exp.post_state for exp in batch], self.device)
+        target_tensor = torch.tensor(target_values, dtype=torch.float32, device=self.device).unsqueeze(1)
         predicted_values = self.value_network(post_state_tensor)
-
-        # Huber Loss（对异常值更鲁棒）
-        # delta设置：当|pred-target| > delta时使用线性损失，否则使用平方损失
-        # 根据loss范围600-1200，设置delta=8.0（正常误差范围内用平方损失，异常值用线性损失）
-        loss = F.huber_loss(predicted_values, target_tensor, delta=8.0)
-
-        # 梯度更新
+        loss = F.smooth_l1_loss(predicted_values, target_tensor, beta=self.smooth_l1_beta)
         self.optimizer.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.value_network.parameters(), max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_(self.value_network.parameters(), max_norm=self.grad_clip_norm)
         self.optimizer.step()
+        
+        return self._complete_learning_update(loss.item())
 
-        # 更新计数器
+    def _complete_learning_update(self, loss_value):
         self.train_step += 1
         self.update_counter += 1
-
-        # 记录loss到wandb
-        loss_value = loss.item()
-
-        # 额外监控：计算如果用MSE会是多少（用于对比）
-        mse_loss_value = F.mse_loss(predicted_values, target_tensor).item()
-        diff_abs_max = torch.abs(predicted_values - target_tensor).max().item()
-
-        wandb.log({
-            'train/loss': loss_value,                    # Huber Loss
-            'train/mse_loss_reference': mse_loss_value,  # MSE Loss作为参考
-            'train/max_abs_diff': diff_abs_max,          # 最大绝对差值
-            'train/epsilon': self.epsilon,
-            'train/train_step': self.train_step
-        }, step=self.train_step)
-        
         # 目标网络软更新
         if self.update_counter >= self.target_update_freq:
             self._update_target_network()
             self.update_counter = 0
         
-        self.logger.debug(f"训练步数 {self.train_step}: 损失 = {loss_value:.6f}")
-        
+        self.logger.debug("Train step %d: loss = %.6f", self.train_step, loss_value)
         return loss_value
     
     def _update_target_network(self):
@@ -2396,13 +3253,93 @@ class NeuralADPAgent:
             target_param.data.copy_(self.tau * param.data + (1.0 - self.tau) * target_param.data)
         if self.train_step % 1000 == 0:
             self.logger.info(f"目标网络已更新（训练步数: {self.train_step}，tau={self.tau}）")
-            # 记录目标网络更新到wandb
-            wandb.log({'train/target_update': self.train_step}, step=self.train_step)
     
     def decay_epsilon(self):
         """衰减探索率 — 由 Trainer 在每个决策步结束时调用"""
         self.epsilon = max(self.epsilon_end, self.epsilon * self.epsilon_decay)
     
+    def save_checkpoint(self, filepath: str):
+        checkpoint = {
+            'model_kind': 'adp_postdecision_vehicle_set',
+            'feature_spec': self.feature_metadata,
+            'post_state_dim': self.post_state_dim,
+            'pre_state_dim': self.pre_state_dim,
+            'hidden_dims': list(self.hidden_dims),
+            'discount_spec': self.discount_spec,
+            'objective': self.objective,
+            'tau': self.tau,
+            'target_update_freq': self.target_update_freq,
+            'reward_scale': self.REWARD_SCALE,
+            'environment': {
+                'passenger_generation_mode': self.env.passenger_generation_mode,
+                'passenger_choice_spec': self.env.passenger_generator.utility_choice.metadata(),
+                'express_num': self.env.express_num,
+                'premium_num': self.env.premium_num,
+                'travel_matrix_minutes': self.env.travel_matrix.tolist(),
+                'nhpp_parameters': [
+                    {'origin': int(i), 'destination': int(j),
+                     'coefficients': np.asarray(coeff).tolist(), 'lambda_max': float(bound)}
+                    for (i, j), (coeff, bound) in sorted(self.env.nhpp_parameters.items())
+                ],
+            },
+            'value_network_state_dict': self.value_network.state_dict(),
+            'target_network_state_dict': self.target_network.state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(),
+            'epsilon': self.epsilon,
+            'train_step': self.train_step,
+            'update_counter': self.update_counter,
+        }
+        torch.save(checkpoint, filepath)
+        
+        self.logger.info(f"模型已保存到: {filepath}")
+    
+    def load_checkpoint(self, filepath: str):
+        checkpoint = torch.load(filepath, map_location=self.device, weights_only=True)
+        if (checkpoint.get('model_kind') != 'adp_postdecision_vehicle_set'
+                or checkpoint.get('feature_spec') != self.feature_metadata
+                or checkpoint.get('post_state_dim') != self.post_state_dim):
+            raise ValueError("检查点不是当前逐车三列版本或运营窗口配置不同；342/379/381维旧模型不能直接载入")
+        if checkpoint.get('discount_spec') != self.discount_spec:
+            raise ValueError("检查点的时间折现率或利润确认口径不同；旧固定 gamma 模型需重新训练")
+        if checkpoint.get('objective', self.objective) != self.objective:
+            raise ValueError("检查点的收益目标与当前训练目标不同")
+        saved_demand_mode = checkpoint.get('environment', {}).get('passenger_generation_mode', 'corrected')
+        if saved_demand_mode != self.env.passenger_generation_mode:
+            raise ValueError("检查点与当前乘客生成模式不同，请使用本次需求模式重新训练")
+        saved_choice = checkpoint.get('environment', {}).get('passenger_choice_spec')
+        if saved_choice != self.env.passenger_generator.utility_choice.metadata():
+            raise ValueError("检查点的乘客效用分类或行为 epsilon 不同；旧固定比例模型需重新训练")
+        weights = checkpoint['value_network_state_dict']
+        saved_hidden = tuple(checkpoint.get('hidden_dims') or [
+            weights[f'layers.{i}.weight'].shape[0]
+            for i in range(sum(k.startswith('layers.') and k.endswith('.weight') for k in weights))])
+        if saved_hidden != self.hidden_dims:
+            raise ValueError(f'Checkpoint hidden_dims={saved_hidden}, current={self.hidden_dims}; '
+                             'use the saved architecture to resume, or train the new architecture from scratch')
+        if self._cuda_updater is not None and hasattr(self._cuda_updater, 'close'):
+            self._cuda_updater.close()
+        self.value_network.load_state_dict(checkpoint['value_network_state_dict'])
+        self.target_network.load_state_dict(checkpoint['target_network_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        # Checkpoints may come from a CPU optimizer or from pre-graph CUDA code.
+        # Runtime flags and step-tensor device follow this agent, not the saved machine.
+        is_cuda = torch.device(self.device).type == 'cuda'
+        for group in self.optimizer.param_groups:
+            group.update(fused=True if is_cuda else None, capturable=self.cuda_graphs, foreach=None)
+        for state in self.optimizer.state.values():
+            if 'step' in state:
+                state['step'] = torch.as_tensor(state['step'], dtype=torch.float32,
+                    device=self.device if is_cuda else 'cpu').clone()
+        self.optimizer.zero_grad(set_to_none=True)
+        self._cuda_updater = None  # Captured graphs must never retain old Adam-state pointers.
+        self._train_loss_sum = 0.0
+        self._train_log_count = 0
+        self.epsilon = checkpoint['epsilon']
+        self.train_step = checkpoint['train_step']
+        self.update_counter = checkpoint.get('update_counter', 0)
+        self.replay_buffer.clear()
+        self.logger.info(f"模型已从 {filepath} 加载")
+        self.summary_logger.info(f"加载模型: {filepath} (步数: {self.train_step}, ε: {self.epsilon:.3f})")
     
     def get_training_info(self) -> Dict[str, Any]:
         return {
@@ -2421,283 +3358,226 @@ class NeuralADPAgent:
 # ========== 4. 训练器类 ==========
 
 class Trainer:
-    """训练器类 — 管理训练流程
-    
-    关键修复：
-    - 正确回填经验的 transition_reward 和 next_action_evals
-    - ε 衰减在每个决策步结束后执行
-    """
-    
-    def __init__(self, 
-                 agent: NeuralADPAgent,
-                 env: DualServiceRideHailingEnv,
-                 num_episodes: int = 1000,
-                 save_freq: int = 100,
-                 log_freq: int = 10,
-                 wandb_project: str = "ride-hailing-adp",
-                 wandb_run_name: str = None):
+    """Local training loop writing episode metrics, metadata, and checkpoints."""
+
+    def __init__(
+        self,
+        agent: NeuralADPAgent,
+        env: EfficientNHPPRideHailingEnv,
+        num_episodes: int = 100,
+        save_freq: int = 50,
+        log_freq: int = 1,
+        output_dir: str | Path = "outputs/adp_nhpp",
+        method_name: str = "adp_nhpp",
+        save_model: bool = True,
+    ):
+        if not isinstance(log_freq, int) or log_freq < 1:
+            raise ValueError("log_freq must be a positive integer")
+        if agent.env is not env or agent.beta_per_second != env.beta_per_second:
+            raise ValueError("Trainer must use the agent's bound environment and discount rate")
         self.agent = agent
         self.env = env
-        self.num_episodes = num_episodes
-        self.save_freq = save_freq
-        self.log_freq = log_freq
-        
+        self.num_episodes = int(num_episodes)
+        self.save_freq = int(save_freq)
+        self.log_freq = int(log_freq)
+        self.method_name = method_name
+        self.save_model = bool(save_model)
+
         self.logger = logging.getLogger('trainer')
         self.summary_logger = logging.getLogger('summary')
-        
-        # 初始化wandb run
-        if wandb_run_name is None:
-            wandb_run_name = f"run_{np.random.randint(1000)}"
-        
-        wandb.init(
-            project=wandb_project,
-            name=wandb_run_name,
-            config={
-                "num_episodes": num_episodes,
-                "learning_rate": agent.optimizer.param_groups[0]['lr'],
-                "gamma": agent.gamma,
-                "epsilon_start": agent.epsilon,
-                "epsilon_end": agent.epsilon_end,
-                "epsilon_decay": agent.epsilon_decay,
-                "buffer_capacity": agent.replay_buffer.buffer.maxlen,
-                "batch_size": agent.batch_size,
-                "target_update_freq": agent.target_update_freq,
-                "tau": agent.tau,
-                "post_state_dim": agent.post_state_dim,
-                "pre_state_dim": agent.pre_state_dim,
-                "env_nodes": env.n_nodes,
-                "env_express_num": env.express_num,
-                "env_premium_num": env.premium_num,
-                "passenger_generation_time": env.passenger_generation_time
-            }
+        self._premium_ratio_window = deque(maxlen=20)
+
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_csv_path = self.output_dir / 'episode_metrics.csv'
+        self._metrics_fields = [
+            'episode', 'train_step', 'reward', 'steps', 'revenue', 'cost', 'profit', 'discounted_profit',
+            'served', 'rejected', 'service_rate', 'epsilon', 'buffer_size', 'avg_loss', 'training_seconds',
+            'served_express', 'rejected_express', 'generated_express',
+            'served_premium', 'rejected_premium', 'generated_premium',
+            'served_dual', 'rejected_dual', 'generated_dual',
+            'served_by_express_vehicle', 'served_by_premium_vehicle',
+            'premium_service_ratio', 'premium_service_ratio_pct',
+            'premium_service_ratio_ma20', 'premium_service_ratio_pct_ma20',
+            'premium_passenger_ratio', 'premium_passenger_ratio_pct',
+        ]
+        with self.metrics_csv_path.open('w', encoding='utf-8', newline='') as handle:
+            csv.DictWriter(handle, fieldnames=self._metrics_fields).writeheader()
+
+        metadata = dict(
+            method=self.method_name,
+            configured_episodes=self.num_episodes,
+            feature_spec=agent.feature_metadata,
+            discount_spec=agent.discount_spec,
+            objective=agent.objective,
+            smooth_l1_beta=agent.smooth_l1_beta,
+            grad_clip_norm=agent.grad_clip_norm,
+            hidden_dims=list(agent.hidden_dims),
+            shared_vehicle_encoding=agent.shared_vehicle_encoding,
+            gpu_replay_requested=agent.gpu_replay,
+            passenger_generation_mode=env.passenger_generation_mode,
+            passenger_choice_spec=env.passenger_generator.utility_choice.metadata(),
         )
-        
-        self.logger.info(f"训练器初始化完成，计划训练 {num_episodes} 回合")
-        self.summary_logger.info(f"开始训练，共 {num_episodes} 回合，wandb项目: {wandb_project}")
-    
-    def _collect_action_evals(self) -> List[Tuple[float, np.ndarray]]:
-        """收集当前状态所有可行动作的 (R_inst, post_state_vector) 对"""
+        (self.output_dir / 'run_metadata.json').write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8'
+        )
+        self.summary_logger.info("[%s] Output directory: %s", self.method_name, self.output_dir.resolve())
+
+    def _collect_action_evals(self) -> List[Tuple[float, PostDecisionState]]:
         action_evals = self.env.evaluate_actions()
         if not action_evals:
             return []
-        result = []
-        for ae in action_evals:
-            result.append((ae.estimated_immediate_reward, 
-                          ae.post_decision_state.get_state_vector().copy()))
-        return result
-    
-    def train_episode(self) -> Dict[str, float]:
-        """
-        训练一个回合 — 修复经验回填逻辑
-        
-        按照算法：
-        1. 选择动作 → 执行动作 → 得到 S_t^a（post_state）
-        2. 环境推进 → 得到 S_{t+1} 和 transition_reward
-        3. 存储经验 (S_t^a, S_{t+1}, r_trans) 到 replay buffer
-        
-        实现方式：
-        - 维护 prev_experience 追踪上一个未完成的经验
-        - 在下一个决策点到来时，回填 transition_reward 和 next_action_evals
-        """
-        observation = self.env.reset()
-        
-        episode_reward = 0.0
-        episode_steps = 0
-        done = False
-        
+        return [(ae.estimated_immediate_reward, ae.post_decision_state) for ae in action_evals]
+
+    def train_episode(self) -> Dict[str, Any]:
+        self.env.reset()
+        episode_losses = []
+        done = self.env.get_current_pre_state() is None
         self.agent.reset_episode_stats()
-        
-        # 追踪上一次决策的经验，等待回填
-        prev_post_state: Optional[PostDecisionState] = None
-        accumulated_transition_reward: float = 0.0  # 从上一个决策后状态到当前的累积转移奖励
-        
+
         while not done:
             current_pre_state = self.env.get_current_pre_state()
-            
-            if current_pre_state is None:
-                observation, reward, done, info = self.env._advance_to_next_event()
-                episode_reward += reward
-                continue
-            
-            # ========== 回填上一个经验并存储 ==========
-            if prev_post_state is not None:
-                # 收集当前状态 S_{t+1} 的所有可行动作评估
-                next_action_evals = self._collect_action_evals()
-                
-                # 创建完整经验并存储
-                experience = Experience(
-                    post_state=prev_post_state,
-                    transition_reward=accumulated_transition_reward,
-                    next_action_evals=next_action_evals if next_action_evals else None,
-                    done=False  
-                )
-                self.agent.store_experience(experience)
-                
-                # 学习
-                if len(self.agent.replay_buffer) >= self.agent.batch_size:
-                    self.agent.learn()
-            
-            # ========== 选择并执行动作 ==========
-            action, action_eval, q_values = self.agent.select_action(current_pre_state)
-            
+            action, action_eval, _ = self.agent.select_action(current_pre_state)
             if action is None:
-                observation, reward, done, info = self.env._advance_to_next_event()
-                episode_reward += reward
+                _, _, done, _ = self.env._advance_to_next_event()
                 continue
-            
+
             action_info = {
                 'travel_time_seconds': action_eval.travel_time_seconds,
-                'estimated_immediate_reward': action_eval.estimated_immediate_reward
+                'estimated_immediate_reward': action_eval.estimated_immediate_reward,
             }
-            
-            # 执行动作 → 得到即时奖励 + 环境推进到下一个决策点
-            observation, immediate_reward, done, info = self.env.step(action, action_info)
-            episode_reward += immediate_reward
-            
-            # 从环境获取本次决策的 post_state
-            env_exp = self.env.get_experience()
-            if env_exp is not None:
-                # 保存 post_state，等下一个决策点到来时回填
-                prev_post_state = env_exp.post_state
-                accumulated_transition_reward = 0.0
-            else:
-                prev_post_state = None
-                accumulated_transition_reward = 0.0
-            
-            # ε 衰减 — 每个决策步结束后
+            _, _, done, info = self.env.step(action, action_info)
             self.agent.decay_epsilon()
-            
-            episode_steps += 1
-        
-        # ========== Episode 结束：存储最后一个经验（done=True）==========
-        if prev_post_state is not None:
-            experience = Experience(
-                post_state=prev_post_state,
-                transition_reward=accumulated_transition_reward,
-                next_action_evals=None,
-                done=True
-            )
-            self.agent.store_experience(experience)
-            
-            if len(self.agent.replay_buffer) >= self.agent.batch_size:
-                self.agent.learn()
-        
-        # 记录episode指标到wandb
-        wandb.log({
-            'episode/reward': episode_reward,
-            'episode/steps': episode_steps,
-            'episode/revenue': self.env.episode_revenue,
-            'episode/cost': self.env.episode_cost,
-            'episode/profit': self.env.episode_revenue + self.env.episode_cost,
-            'episode/served': self.env.episode_served,
-            'episode/rejected': self.env.episode_rejected,
-            'episode/service_rate': self.env.episode_served / max(1, self.env.episode_served + self.env.episode_rejected),
-            'episode/epsilon': self.agent.epsilon,
-            'episode/buffer_size': len(self.agent.replay_buffer)
-        }, step=self.agent.train_step)
-        
-        episode_info = {
-            'episode_reward': episode_reward,
-            'episode_steps': episode_steps,
+
+            experience = info['current_experience']
+            if experience is not None:
+                if not done:
+                    experience.next_action_evals = self._collect_action_evals() or None
+                self.agent.store_experience(experience)
+                if len(self.agent.replay_buffer) >= self.agent.batch_size:
+                    loss_val = self.agent.learn()
+                    if loss_val is not None:
+                        episode_losses.append(loss_val)
+
+        avg_loss = float(np.mean(episode_losses)) if episode_losses else 0.0
+        return {
+            'episode_reward': self.env.episode_reward,
+            'episode_steps': self.env.episode_step,
             'episode_revenue': self.env.episode_revenue,
             'episode_cost': self.env.episode_cost,
             'episode_served': self.env.episode_served,
             'episode_rejected': self.env.episode_rejected,
-            'total_profit': self.env.episode_revenue + self.env.episode_cost
+            'total_profit': self.env.episode_revenue + self.env.episode_cost,
+            'discounted_profit': self.env.episode_discounted_profit,
+            'avg_loss': avg_loss,
+            'passenger_plot_stats': self.env.get_passenger_plot_statistics(validate=True),
         }
-        
-        return episode_info
-    
-    def train(self):
-        """执行训练"""
-        self.logger.info("="*60)
-        self.logger.info("开始训练")
-        self.logger.info("="*60)
-        self.summary_logger.info("训练开始")
-        
+
+    def _record_episode_metrics(self, episode: int, info: Dict[str, Any]) -> None:
+        row = dict(
+            episode=episode,
+            train_step=self.agent.train_step,
+            reward=info['episode_reward'],
+            steps=info['episode_steps'],
+            revenue=info['episode_revenue'],
+            cost=info['episode_cost'],
+            profit=info['total_profit'],
+            discounted_profit=info['discounted_profit'],
+            served=info['episode_served'],
+            rejected=info['episode_rejected'],
+            service_rate=info['episode_served'] / max(1, info['episode_served'] + info['episode_rejected']),
+            epsilon=self.agent.epsilon,
+            buffer_size=len(self.agent.replay_buffer),
+            avg_loss=info['avg_loss'],
+            training_seconds=info.get('training_seconds'),
+        )
+        row.update(info['passenger_plot_stats'])
+        self._premium_ratio_window.append(row['premium_service_ratio'])
+        average = (
+            sum(self._premium_ratio_window) / 20
+            if len(self._premium_ratio_window) == 20
+            and all(v is not None for v in self._premium_ratio_window)
+            else None
+        )
+        row['premium_service_ratio_ma20'] = average
+        row['premium_service_ratio_pct_ma20'] = average * 100.0 if average is not None else None
+        with self.metrics_csv_path.open('a', encoding='utf-8', newline='') as handle:
+            csv.DictWriter(handle, fieldnames=self._metrics_fields).writerow(row)
+
+    def train(self) -> Dict[str, Any]:
+        last_info: Dict[str, Any] = {}
         for episode in range(1, self.num_episodes + 1):
+            started = time.perf_counter()
             episode_info = self.train_episode()
-            
-            self.logger.info(f"回合 {episode}/{self.num_episodes}: "
-                           f"奖励={episode_info['episode_reward']:.2f}, "
-                           f"利润={episode_info['total_profit']:.2f}, "
-                           f"服务={episode_info['episode_served']}, "
-                           f"流失={episode_info['episode_rejected']}")
-            
-            if episode % self.log_freq == 0:
-                agent_info = self.agent.get_training_info()
+            episode_info['training_seconds'] = time.perf_counter() - started
+            self._record_episode_metrics(episode, episode_info)
+            last_info = episode_info
+
+            if self.save_model and self.save_freq > 0 and episode % self.save_freq == 0:
+                ckpt_path = self.output_dir / f"{self.method_name}_ep{episode}.pth"
+                self.agent.save_checkpoint(str(ckpt_path))
+
+            if episode % self.log_freq == 0 or episode == self.num_episodes:
                 self.summary_logger.info(
-                    f"回合{episode:3d}: "
-                    f"奖励={episode_info['episode_reward']:7.1f} "
-                    f"利润={episode_info['total_profit']:7.1f} "
-                    f"服务={episode_info['episode_served']:4d} "
-                    f"流失={episode_info['episode_rejected']:4d} "
-                    f"ε={self.agent.epsilon:.3f}"
+                    '[%s] Episode %d/%d | profit=%.2f | discounted=%.2f | served=%d | lost=%d | eps=%.3f | %.2fs',
+                    self.method_name, episode, self.num_episodes,
+                    episode_info['total_profit'], episode_info['discounted_profit'],
+                    episode_info['episode_served'], episode_info['episode_rejected'],
+                    self.agent.epsilon, episode_info['training_seconds'],
                 )
-        
-        self.logger.info("="*60)
-        self.logger.info("训练完成")
-        self.logger.info("="*60)
-        self.summary_logger.info("训练完成")
-        
-        
-        # 关闭wandb run
-        wandb.finish()
-        
-        self.print_training_summary()
-    
-    def print_training_summary(self):
-        """打印训练总结（仅控制台输出，数据从wandb查看）"""
-        self.logger.info("="*60)
-        self.logger.info("训练总结")
-        self.logger.info("="*60)
-        self.logger.info(f"总回合数: {self.num_episodes}")
-        self.logger.info(f"最终探索率: {self.agent.epsilon:.3f}")
-        self.logger.info(f"最终缓冲区大小: {len(self.agent.replay_buffer)}")
-        self.logger.info(f"训练步数: {self.agent.train_step}")
-        self.logger.info("\n详细训练曲线请查看wandb项目")
-        
-        self.summary_logger.info("="*40)
-        self.summary_logger.info("训练总结")
-        self.summary_logger.info("="*40)
-        self.summary_logger.info(f"总回合数: {self.num_episodes}")
-        self.summary_logger.info(f"最终探索率: {self.agent.epsilon:.3f}")
-        self.summary_logger.info(f"详细训练曲线请查看wandb项目")
+
+        if self.save_model:
+            final_path = self.output_dir / f"{self.method_name}_final.pth"
+            self.agent.save_checkpoint(str(final_path))
+            self.summary_logger.info("[%s] Saved final checkpoint to %s", self.method_name, final_path)
+
+        self.summary_logger.info(
+            '[%s] Finished | episodes=%d | train_steps=%d | eps=%.3f | replay=%d',
+            self.method_name, self.num_episodes, self.agent.train_step,
+            self.agent.epsilon, len(self.agent.replay_buffer),
+        )
+        return last_info
+
+
 # ========== 第六部分：日志配置 ==========
 
 import os
 import logging
 from datetime import datetime
 from typing import Dict
-import wandb
 
 class LoggerConfig:
     """日志配置类 - 统一的日志系统设置（仅保留控制台输出）"""
     
     # 类变量，存储已创建的logger引用
     _loggers: Dict[str, logging.Logger] = {}
+    _detailed = False
     
     @classmethod
-    def setup_loggers(cls, log_dir: str = "logs", level: int = logging.INFO) -> Dict[str, logging.Logger]:
+    def setup_loggers(cls, log_dir: str = "logs", level: int = logging.INFO,
+                      detailed: bool = False) -> Dict[str, logging.Logger]:
         """
-        设置统一的日志系统（仅保留控制台输出，所有详细日志通过wandb记录）
+        默认只输出摘要和警告/错误；逐事件日志仅在 detailed=True 时输出。
         
         Args:
             log_dir: 日志目录（保留参数但不再使用，为兼容性保留）
             level: 日志级别
+            detailed: 是否显示逐事件信息
             
         Returns:
             Dict[str, logging.Logger]: 配置好的logger字典
         """
         # 定义要创建的logger名称
         logger_names = ['trainer', 'environment', 'agent', 'summary']
+        cls._detailed = detailed
         
         # 清除所有现有logger的handler（防止重复）
         for logger_name in logger_names:
             logger = logging.getLogger(logger_name)
             for handler in logger.handlers[:]:
                 logger.removeHandler(handler)
-            logger.setLevel(level)
+            logger.setLevel(level if detailed or logger_name == 'summary'
+                            else max(level, logging.WARNING))
             logger.propagate = False  # 禁止传播到父logger
         
         # 日志格式定义
@@ -2717,7 +3597,7 @@ class LoggerConfig:
         # 1. 训练器logger（控制台输出）
         trainer_logger = logging.getLogger('trainer')
         trainer_console = logging.StreamHandler()
-        trainer_console.setLevel(level)
+        trainer_console.setLevel(trainer_logger.level)
         trainer_console.setFormatter(console_formatter)
         trainer_logger.addHandler(trainer_console)
         cls._loggers['trainer'] = trainer_logger
@@ -2725,7 +3605,7 @@ class LoggerConfig:
         # 2. 环境logger（控制台输出）
         env_logger = logging.getLogger('environment')
         env_console = logging.StreamHandler()
-        env_console.setLevel(level)
+        env_console.setLevel(env_logger.level)
         env_console.setFormatter(console_formatter)
         env_logger.addHandler(env_console)
         cls._loggers['environment'] = env_logger
@@ -2733,7 +3613,7 @@ class LoggerConfig:
         # 3. 智能体logger（控制台输出）
         agent_logger = logging.getLogger('agent')
         agent_console = logging.StreamHandler()
-        agent_console.setLevel(level)
+        agent_console.setLevel(agent_logger.level)
         agent_console.setFormatter(console_formatter)
         agent_logger.addHandler(agent_console)
         cls._loggers['agent'] = agent_logger
@@ -2747,9 +3627,7 @@ class LoggerConfig:
         cls._loggers['summary'] = summary_logger
         
         # 记录初始化信息
-        summary_logger.info(f"日志系统已初始化，仅保留控制台输出")
-        summary_logger.info(f"日志级别: {logging.getLevelName(level)}")
-        summary_logger.info(f"详细训练曲线和指标请查看wandb项目")
+        summary_logger.info("终端日志: %s", "详细模式" if detailed else "回合摘要 + 警告/错误")
         
         return cls._loggers
     
@@ -2798,14 +3676,8 @@ class LoggerConfig:
     
     @classmethod
     def cleanup(cls):
-        """清理所有logger的handler并关闭wandb"""
-        # 关闭wandb（如果处于活动状态）
-        try:
-            if wandb.run is not None:
-                wandb.finish()
-        except:
-            pass
-        
+        """Close and remove all configured logger handlers."""
+
         # 清理logger handlers
         for logger_name in ['trainer', 'environment', 'agent', 'summary']:
             logger = logging.getLogger(logger_name)
@@ -2813,588 +3685,151 @@ class LoggerConfig:
                 handler.close()
                 logger.removeHandler(handler)
         cls._loggers.clear()
-# ========== 第七部分：主程序和测试 ==========
 
-import logging
-import time
-from typing import Dict, Any
-import wandb
 
-# ========== 基于真实出租车数据的NHPP配置类（按秒计算的λ(t)函数） ==========
+# ========== Config-Driven Interface & CLI ==========
 
-class RealNHPPConfig:
-    """真实NHPP参数配置类 - 基于按秒计算的λ(t)函数"""
-    
-    def __init__(self, quick_test: bool = True):
-        """
-        初始化配置
-        
-        Args:
-            quick_test: 是否快速测试模式
-        """
-        # 原始区域ID和映射
-        self.original_zone_ids = [237, 161, 236, 186, 162, 230, 142, 239, 163]
-        self.n_nodes = 9
-        
-        # 创建映射
-        self.zone_to_idx = {zone: idx for idx, zone in enumerate(self.original_zone_ids)}
-        self.idx_to_zone = {idx: zone for idx, zone in enumerate(self.original_zone_ids)}
-        
-        # 行程时间矩阵
-        self.travel_matrix =  np.array([
-    [6.095065, 12.676830, 7.456200, 27.558737, 10.594408, 18.981833, 13.565680, 14.377516, 11.535740],
-    [11.123316, 8.745464, 15.501824, 16.953431, 9.221930, 12.725887, 15.589845, 19.934882, 11.458760],
-    [8.708179, 18.470793, 4.822331, 32.131676, 15.598182, 24.639176, 15.033392, 10.513293, 17.185670],
-    [24.104568, 15.698473, 28.693086, 7.422782, 17.223955, 14.270898, 18.512715, 21.920932, 17.156832],
-    [9.197727, 10.546554, 13.072132, 17.778294, 8.060552, 15.498720, 19.464867, 21.402553, 13.607127],
-    [14.984137, 10.033276, 19.728165, 12.377795, 12.237704, 9.081808, 10.825063, 15.109510, 9.267567],
-    [10.434873, 14.605556, 13.125660, 19.957931, 15.867941, 11.334748, 5.550570, 6.831122, 7.922796],
-    [12.661859, 19.881672, 9.886090, 25.166458, 20.431189, 16.644135, 6.938669, 4.771336, 12.904756],
-    [9.457781, 10.383094, 12.952297, 18.012084, 11.087675, 11.520476, 9.454008, 13.270505, 6.973626]
-])
-        
-        # 车辆数量配置
-        if quick_test:
-            self.express_num = 20  # 快速测试
-            self.premium_num = 20  # 快速测试
-            self.num_episodes = 10  # 快速测试回合数
-            self.passenger_generation_time = 600.0  # 10分钟快速测试
-        else:
-            self.express_num = 240  # 完整训练
-            self.premium_num = 60 # 完整训练
-            self.num_episodes = 100  # 训练回合数
-            self.passenger_generation_time = 7200.0  # 2小时完整测试
-        
-        # NHPP参数存储 - 使用按秒计算的λ(t)函数
-        # 格式: {(i,j): (coeff, lambda_max)}，其中coeff是[a0, a1, a2, a3]对应λ(t)=a0+a1*t+a2*t²+a3*t³
-        self.nhpp_parameters = {}
-        
-        # 初始化NHPP参数（81个OD对）
-        self._initialize_nhpp_parameters()
-        
-        # 计算总统计
-        self._calculate_statistics()
-        
-        # 训练参数
-        self.learning_rate = 3e-4
-        self.gamma = 0.99
-        self.epsilon_start = 1.0
-        self.epsilon_end = 0.01
-        self.epsilon_decay = 0.999970127261722
-        self.buffer_capacity = 50000
-        self.batch_size = 64
-        self.target_update_freq = 4000
-        self.tau = 0.005
-        
-        # 训练器参数
-        self.save_freq = 10
-        self.log_freq = 50
-        
-        # wandb配置
-        self.wandb_project = "ride-hailing-adp"
-        self.wandb_run_name = None  # 将在运行时生成
-        
-        self.quick_test = quick_test
-        
-    def _initialize_nhpp_parameters(self):
-        """初始化NHPP参数 - 基于按秒计算的λ(t)函数"""
-        # 格式: λ(t) = a0 + a1·t + a2·t² + a3·t³，其中t∈[0,7200]秒
-        
-        od_params_data = [
-            # OD 237 -> 各个区域
-            (237, 237, [4.288519e-06, -2.689440e-07, 4.249501e-09, 6.457106e-11], 1.825308e-02),
-            (237, 161, [-4.626345e-06, 6.697208e-08, -1.070724e-10, 4.115956e-11], 9.126209e-03),
-            (237, 236, [-1.182392e-06, -2.562051e-07, 5.005277e-09, 9.565997e-11], 2.572618e-02),
-            (237, 186, [4.682650e-06, -1.109498e-07, 5.610211e-10, 6.897683e-12], 2.419063e-03),
-            (237, 162, [-6.024571e-06, 6.068810e-08, 8.704002e-10, 2.569841e-11], 7.473166e-03),
-            (237, 230, [-1.873998e-05, 4.862790e-07, -2.684213e-09, 1.749939e-11], 5.144042e-03),
-            (237, 142, [8.689646e-06, -2.252779e-07, 1.816463e-09, 3.252245e-11], 1.042366e-02),
-            (237, 239, [4.429280e-06, -1.496491e-07, 1.519578e-09, 2.077645e-11], 5.776408e-03),
-            (237, 163, [-1.144856e-06, -3.780439e-09, 4.021873e-10, 1.961877e-11], 4.777839e-03),
-            
-            # OD 161 -> 各个区域
-            (161, 237, [3.472105e-07, -4.941717e-08, 5.406386e-10, 6.598167e-11], 1.458492e-02),
-            (161, 161, [-1.018171e-05, 3.583876e-07, -4.070351e-09, 4.457773e-11], 9.628790e-03),
-            (161, 236, [-4.964172e-06, 2.323562e-08, 1.840490e-09, 4.232474e-11], 1.280434e-02),
-            (161, 186, [5.255078e-07, 4.462124e-08, -1.504787e-09, 3.165679e-11], 6.837867e-03),
-            (161, 162, [3.134278e-06, -1.147202e-07, 9.523395e-10, 1.470773e-11], 3.671841e-03),
-            (161, 230, [-2.878093e-05, 8.468082e-07, -5.826712e-09, 2.726767e-11], 7.187542e-03),
-            (161, 142, [9.402835e-06, -2.976492e-07, 2.999388e-09, 2.325727e-11], 8.512134e-03),
-            (161, 239, [-8.379972e-06, 1.765043e-07, -3.476024e-10, 1.885440e-11], 5.562879e-03),
-            (161, 163, [-2.599387e-06, 7.131556e-08, -3.431487e-10, 2.229608e-11], 5.277144e-03),
-            
-            # OD 236 -> 各个区域
-            (236, 237, [-3.545301e-05, 8.040671e-07, -2.056319e-09, 8.819911e-11], 2.587264e-02),
-            (236, 161, [-7.432181e-06, 1.601056e-07, -5.098230e-10, 2.236382e-11], 5.722213e-03),
-            (236, 236, [-1.710715e-05, 4.385007e-07, -2.589361e-09, 7.243819e-11], 1.626894e-02),
-            (236, 186, [-2.655691e-06, 8.416503e-08, -7.122386e-10, 6.049314e-12], 1.306652e-03),
-            (236, 162, [6.193484e-07, -1.121463e-07, 1.951590e-09, 1.279575e-11], 4.697139e-03),
-            (236, 230, [-1.338168e-05, 3.337041e-07, -1.785231e-09, 1.061783e-11], 3.114949e-03),
-            (236, 142, [1.970654e-05, -4.994402e-07, 3.244396e-09, 3.501387e-11], 1.248006e-02),
-            (236, 239, [4.128990e-07, -8.260660e-08, 1.809341e-09, 2.512357e-11], 7.701243e-03),
-            (236, 163, [-5.808738e-06, 1.746543e-07, -1.567351e-09, 2.114130e-11], 4.566520e-03),
-            
-            # OD 186 -> 各个区域
-            (186, 237, [1.576523e-06, -4.988972e-08, 3.726592e-10, 7.431860e-12], 1.781046e-03),
-            (186, 161, [-3.368880e-06, 1.054401e-07, -1.232179e-09, 1.895229e-11], 4.093694e-03),
-            (186, 236, [4.157142e-06, -1.427216e-07, 1.333047e-09, 3.838626e-12], 1.644879e-03),
-            (186, 186, [-2.918445e-06, 7.099382e-08, -2.390545e-10, 4.544796e-12], 1.535697e-03),
-            (186, 162, [5.208157e-06, -1.661684e-07, 1.541470e-09, 6.414841e-12], 2.687504e-03),
-            (186, 230, [-1.239635e-05, 3.668534e-07, -2.621098e-09, 2.576806e-11], 5.865758e-03),
-            (186, 142, [4.354207e-06, -1.354523e-07, 1.241482e-09, 5.211136e-12], 2.309800e-03),
-            (186, 239, [-2.261560e-06, 4.694380e-08, -7.835045e-11, 4.997391e-12], 1.499862e-03),
-            (186, 163, [-2.486778e-06, 3.916172e-08, -1.920848e-11, 1.254435e-11], 2.977322e-03),
-            
-            # OD 162 -> 各个区域
-            (162, 237, [-4.147758e-06, -3.772395e-08, 2.588504e-09, 2.900237e-11], 1.025584e-02),
-            (162, 161, [-7.788776e-06, 1.831703e-07, -8.585733e-10, 1.750935e-11], 4.362336e-03),
-            (162, 236, [2.627539e-07, -2.411035e-08, 1.135312e-09, 2.812335e-11], 9.350095e-03),
-            (162, 186, [-1.876813e-06, 1.630817e-08, 3.744094e-10, 1.459987e-11], 3.932941e-03),
-            (162, 162, [2.392937e-06, -1.595325e-07, 2.547587e-09, 7.287699e-12], 4.151390e-03),
-            (162, 230, [-2.192118e-05, 5.798147e-07, -2.920828e-09, 1.518187e-11], 6.028436e-03),
-            (162, 142, [4.363591e-06, -1.545254e-07, 1.763856e-09, 1.259974e-11], 4.530688e-03),
-            (162, 239, [-4.166526e-06, 1.254784e-07, -6.617667e-10, 1.141594e-11], 3.447187e-03),
-            (162, 163, [-3.199967e-06, 4.481227e-08, 3.828355e-10, 9.360973e-12], 3.218061e-03),
-            
-            # OD 230 -> 各个区域
-            (230, 237, [5.499063e-06, -2.586584e-07, 3.177738e-09, 8.185053e-12], 4.295474e-03),
-            (230, 161, [-2.796452e-06, 6.537343e-08, -3.991822e-10, 1.741435e-11], 3.761499e-03),
-            (230, 236, [5.377071e-06, -1.695466e-07, 1.596249e-09, 1.140365e-11], 4.001733e-03),
-            (230, 186, [-3.950692e-06, 1.455167e-07, -1.470108e-09, 2.118264e-11], 4.575451e-03),
-            (230, 162, [-5.874426e-06, 1.546964e-07, -9.074263e-10, 1.008862e-11], 2.503051e-03),
-            (230, 230, [-1.740744e-05, 4.807491e-07, -2.587522e-09, 1.752019e-11], 6.076448e-03),
-            (230, 142, [1.107320e-06, -7.050116e-08, 1.236275e-09, 2.131709e-11], 6.030266e-03),
-            (230, 239, [4.344823e-06, -1.781532e-07, 2.212181e-09, 7.496671e-12], 3.490403e-03),
-            (230, 163, [4.025765e-06, -1.642983e-07, 1.821601e-09, 1.097705e-11], 3.693648e-03),
-            
-            # OD 142 -> 各个区域
-            (142, 237, [7.150659e-06, -2.490867e-07, 3.161889e-09, 1.496048e-11], 7.726075e-03),
-            (142, 161, [-3.894388e-06, 1.122167e-07, -9.890127e-10, 1.756062e-11], 3.793093e-03),
-            (142, 236, [-5.133085e-06, 1.411129e-07, -9.406289e-10, 2.464557e-11], 5.410782e-03),
-            (142, 186, [-1.848661e-06, 8.040470e-08, -1.011235e-09, 7.260366e-12], 1.568239e-03),
-            (142, 162, [-3.828699e-06, 9.905553e-08, -6.529523e-10, 1.098436e-11], 2.372621e-03),
-            (142, 230, [-2.098277e-05, 6.235109e-07, -4.580695e-09, 2.174582e-11], 4.862090e-03),
-            (142, 142, [-4.645113e-06, 1.314205e-07, -6.362314e-10, 2.197503e-11], 5.705123e-03),
-            (142, 239, [7.770008e-06, -2.456481e-07, 2.486476e-09, 2.835362e-11], 9.068540e-03),
-            (142, 163, [7.131891e-07, -2.772992e-08, 7.729083e-10, 1.332730e-11], 5.054186e-03),
-            
-            # OD 239 -> 各个区域
-            (239, 237, [-9.327763e-06, 2.426117e-07, -1.456856e-09, 2.038103e-11], 4.747620e-03),
-            (239, 161, [2.984133e-06, -1.064756e-07, 8.315010e-10, 9.358917e-12], 2.425228e-03),
-            (239, 236, [-1.773589e-06, 4.795929e-09, 7.062432e-10, 2.174994e-11], 6.018498e-03),
-            (239, 186, [1.313769e-06, -3.687938e-08, 2.827993e-10, 1.810669e-12], 6.966122e-04),
-            (239, 162, [1.595291e-06, -5.582179e-08, 4.226275e-10, 4.888671e-12], 1.254451e-03),
-            (239, 230, [-1.768897e-05, 4.472078e-07, -2.572915e-09, 1.418036e-11], 3.770382e-03),
-            (239, 142, [1.551186e-05, -4.423415e-07, 3.652768e-09, 3.188613e-11], 1.125356e-02),
-            (239, 239, [1.038816e-05, -2.790386e-07, 1.939109e-09, 2.106009e-11], 6.767739e-03),
-            (239, 163, [3.049822e-06, -1.025645e-07, 9.879905e-10, 9.574753e-12], 2.744785e-03),
-            
-            # OD 163 -> 各个区域
-            (163, 237, [2.533698e-07, -6.089925e-08, 1.718918e-09, 2.437903e-11], 8.064508e-03),
-            (163, 161, [5.630440e-08, 3.619569e-10, -1.569541e-10, 2.528417e-11], 5.461380e-03),
-            (163, 236, [4.579425e-06, -2.013888e-07, 3.071956e-09, 1.871742e-11], 7.827069e-03),
-            (163, 186, [6.268557e-06, -1.648915e-07, 9.444878e-10, 1.057653e-11], 2.950162e-03),
-            (163, 162, [4.645113e-06, -1.580243e-07, 1.725722e-09, 8.748108e-12], 3.718161e-03),
-            (163, 230, [-3.278793e-05, 9.212004e-07, -5.592299e-09, 2.365097e-11], 7.858258e-03),
-            (163, 142, [3.763011e-06, -1.039319e-07, 1.226610e-09, 1.880922e-11], 6.884514e-03),
-            (163, 239, [-7.976457e-07, 1.316115e-08, 9.423819e-11, 1.826959e-11], 4.315735e-03),
-            (163, 163, [3.115510e-06, -8.767400e-08, 6.307024e-10, 9.049834e-12], 2.487967e-03),
-        ]
-        
-        # 转换为索引格式并存储
-        for orig_zone, dest_zone, coeff, lambda_max in od_params_data:
-            orig_idx = self.zone_to_idx[orig_zone]
-            dest_idx = self.zone_to_idx[dest_zone]
-            self.nhpp_parameters[(orig_idx, dest_idx)] = (np.array(coeff), lambda_max)
-        
-        # 验证数据完整性
-        if len(self.nhpp_parameters) != 81:
-            logging.warning(f"NHPP参数数量不完整: {len(self.nhpp_parameters)}/81")
-        else:
-            logging.info(f"成功加载81个OD对的NHPP参数")
-    
-    def _calculate_statistics(self):
-        """计算NHPP统计信息"""
-        # 计算总λ_max
-        lambda_values = [lambda_max for _, lambda_max in self.nhpp_parameters.values()]
-        self.total_lambda_max = sum(lambda_values)
-        
-        # 计算区域内出行统计
-        self.same_zone_od_count = len([(i,j) for i,j in self.nhpp_parameters.keys() if i == j])
-        
-        # 区域内出行的λ_max总和
-        self.same_zone_lambda_max = sum(
-            lambda_max for (i,j), (_, lambda_max) in self.nhpp_parameters.items() if i == j
-        )
-        
-        # 计算2小时期望乘客数（近似）
-        self.expected_passengers_2h = self.total_lambda_max * 7200  # λ_max * 7200秒
-        
-        # 区域内出行期望乘客数
-        self.expected_same_od_2h = self.same_zone_lambda_max * 7200
-        
-        # 区域内出行比例
-        self.same_od_proportion = self.same_zone_lambda_max / self.total_lambda_max if self.total_lambda_max > 0 else 0
-        
-        # 验证区域内出行OD 0->0
-        if (0, 0) in self.nhpp_parameters:
-            coeff_00, lambda_max_00 = self.nhpp_parameters[(0, 0)]
-            a0, a1, a2, a3 = coeff_00
-            logging.debug(f"OD 0->0参数: λ(t) = {a0:.2e} + {a1:.2e}·t + {a2:.2e}·t² + {a3:.2e}·t³")
-            logging.debug(f"OD 0->0 λ_max: {lambda_max_00:.6f}")
-        
-    def print_summary(self):
-        """打印配置摘要"""
-        logger = logging.getLogger('summary')
-        
-        logger.info("\n" + "="*60)
-        logger.info("真实出租车数据NHPP参数配置摘要")
-        logger.info("λ(t) = a0 + a1·t + a2·t² + a3·t³，t∈[0,7200]秒")
-        logger.info("="*60)
-        
-        logger.info(f"区域配置:")
-        logger.info(f"  原始区域ID: {self.original_zone_ids}")
-        logger.info(f"  区域数量: {self.n_nodes}")
-        
-        logger.info(f"NHPP参数:")
-        logger.info(f"  OD对总数: {len(self.nhpp_parameters)}")
-        logger.info(f"  区域内出行OD对: {self.same_zone_od_count}")
-        logger.info(f"  系统最大总到达率: {self.total_lambda_max:.6f} 乘客/秒")
-        logger.info(f"  系统最大总到达率: {self.total_lambda_max*3600:.2f} 乘客/小时")
-        logger.info(f"  2小时期望乘客数: {self.expected_passengers_2h:.0f} 乘客")
-        logger.info(f"  区域内出行λ_max: {self.same_zone_lambda_max:.6f} 乘客/秒")
-        logger.info(f"  区域内出行比例: {self.same_od_proportion*100:.1f}%")
-        logger.info(f"  区域内出行期望: {self.expected_same_od_2h:.0f} 乘客/2小时")
-        
-        # 示例OD对
-        logger.info(f"\n关键OD对验证:")
-        # OD 237->237（区域内出行）
-        test_od = (0, 0)  # 237->237
-        if test_od in self.nhpp_parameters:
-            coeff, lambda_max = self.nhpp_parameters[test_od]
-            a0, a1, a2, a3 = coeff
-            logger.info(f"  OD 237->237 (索引0->0):")
-            logger.info(f"    λ(t) = {a0:.2e} + {a1:.2e}·t + {a2:.2e}·t² + {a3:.2e}·t³")
-            logger.info(f"    λ_max: {lambda_max:.6f} 乘客/秒")
-            logger.info(f"    期望乘客数/2小时: {lambda_max * 7200:.0f}")
-            
-            # 计算在t=0和t=7200时的λ值
-            λ0 = a0
-            λ7200 = a0 + a1*7200 + a2*(7200**2) + a3*(7200**3)
-            logger.info(f"    λ(0) = {λ0:.6f}, λ(7200) = {λ7200:.6f}")
-        
-        # OD 237->161（跨区域出行）
-        test_od2 = (0, 1)  # 237->161
-        if test_od2 in self.nhpp_parameters:
-            coeff, lambda_max = self.nhpp_parameters[test_od2]
-            a0, a1, a2, a3 = coeff
-            logger.info(f"  OD 237->161 (索引0->1):")
-            logger.info(f"    λ(t) = {a0:.2e} + {a1:.2e}·t + {a2:.2e}·t² + {a3:.2e}·t³")
-            logger.info(f"    λ_max: {lambda_max:.6f} 乘客/秒")
-        
-        logger.info(f"仿真配置:")
-        logger.info(f"  快车数量: {self.express_num}")
-        logger.info(f"  专车数量: {self.premium_num}")
-        logger.info(f"  总车辆数: {self.express_num + self.premium_num}")
-        logger.info(f"  乘客生成时间: {self.passenger_generation_time}秒 ({self.passenger_generation_time/60:.1f}分钟)")
-        logger.info(f"  模式: {'快速测试' if self.quick_test else '完整训练'}")
-        
-        logger.info(f"训练参数:")
-        logger.info(f"  学习率: {self.learning_rate}")
-        logger.info(f"  折扣因子: {self.gamma}")
-        logger.info(f"  初始探索率: {self.epsilon_start}")
-        logger.info(f"  目标更新频率: {self.target_update_freq}")
-        logger.info(f"  批次大小: {self.batch_size}")
-        logger.info(f"  缓冲区容量: {self.buffer_capacity}")
-        
-        logger.info(f"wandb配置:")
-        logger.info(f"  项目名称: {self.wandb_project}")
-        
-        if self.quick_test:
-            logger.info(f"  训练回合数: {self.num_episodes}")
-            logger.info(f"  保存频率: {self.save_freq}")
-            logger.info(f"  日志频率: {self.log_freq}")
-        
-        logger.info("="*60)
-    
-    def get_nhpp_parameters(self):
-        """获取NHPP参数"""
-        return self.nhpp_parameters
-    
-    def get_coefficients_dict(self):
-        """获取多项式系数字典"""
-        coeff_dict = {}
-        for (i, j), (coeff, _) in self.nhpp_parameters.items():
-            coeff_dict[(i, j)] = coeff
-        return coeff_dict
-    
-    def get_lambda_max_dict(self):
-        """获取λ_max字典"""
-        lambda_dict = {}
-        for (i, j), (_, lambda_max) in self.nhpp_parameters.items():
-            lambda_dict[(i, j)] = lambda_max
-        return lambda_dict
+import argparse
+try:
+    from methods.config_loader import InstanceConfig, load_instance_config
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from methods.config_loader import InstanceConfig, load_instance_config
 
-# ========== 使用真实出租车数据的主程序 ==========
 
-def run_real_nhpp_test(quick_test: bool = True):
-    """
-    运行真实出租车数据测试
-    
-    Args:
-        quick_test: 是否快速测试模式
-    """
-    summary_logger = logging.getLogger('summary')
-    
-    summary_logger.info("\n" + "="*60)
-    summary_logger.info(f"真实出租车数据{'快速' if quick_test else '完整'}测试")
-    summary_logger.info("="*60)
-    
-    # 创建真实出租车数据配置
-    config = RealNHPPConfig(quick_test=quick_test)
-    config.print_summary()
-    
-    # 创建环境 - 使用新的EfficientNHPPRideHailingEnv类
+def set_random_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(device: str) -> str:
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return device
+
+
+def train_agent_in_env(
+    *,
+    config: InstanceConfig,
+    env: EfficientNHPPRideHailingEnv,
+    method_name: str,
+    output_dir: str | Path,
+    device: str = "auto",
+    save_model: bool = True,
+) -> Dict[str, Any]:
+    LoggerConfig.setup_loggers(detailed=False)
+    resolved_device = resolve_device(device)
+    vehicle_dist_dim = env._get_vehicle_distribution_dim()
+    pre_state_dim = (config.n_nodes * config.n_nodes) + (2 * config.n_nodes) + vehicle_dist_dim
+    post_state_dim = env.feature_spec.input_dim
+    tc = config.training
+
+    agent = NeuralADPAgent(
+        post_state_dim=post_state_dim,
+        pre_state_dim=pre_state_dim,
+        env=env,
+        learning_rate=tc.learning_rate,
+        beta_per_second=tc.beta_per_second,
+        epsilon_start=tc.epsilon_start,
+        epsilon_end=tc.epsilon_end,
+        epsilon_decay=tc.epsilon_decay,
+        buffer_capacity=tc.buffer_capacity,
+        batch_size=tc.batch_size,
+        target_update_freq=tc.target_update_freq,
+        tau=tc.tau,
+        device=resolved_device,
+        cuda_graphs=tc.cuda_graphs,
+        hidden_dims=tc.hidden_dims,
+        shared_vehicle_encoding=tc.shared_vehicle_encoding,
+        gpu_replay=tc.gpu_replay,
+        smooth_l1_beta=tc.smooth_l1_beta,
+        grad_clip_norm=tc.grad_clip_norm,
+    )
+    trainer = Trainer(
+        agent=agent,
+        env=env,
+        num_episodes=tc.num_episodes,
+        save_freq=tc.save_freq,
+        log_freq=tc.log_freq,
+        output_dir=output_dir,
+        method_name=method_name,
+        save_model=save_model,
+    )
+    try:
+        return trainer.train()
+    finally:
+        LoggerConfig.cleanup()
+
+
+def train_adp_nhpp(
+    config: InstanceConfig,
+    *,
+    output_dir: str | Path = "outputs/adp_nhpp",
+    episodes: Optional[int] = None,
+    horizon_seconds: Optional[float] = None,
+    device: str = "auto",
+    seed: int = 42,
+    save_model: bool = True,
+) -> Dict[str, Any]:
+    if episodes is not None:
+        config.training.num_episodes = int(episodes)
+    if horizon_seconds is not None:
+        config.horizon_seconds = float(horizon_seconds)
+
+    set_random_seed(seed)
     env = EfficientNHPPRideHailingEnv(
         n_nodes=config.n_nodes,
         express_num=config.express_num,
         premium_num=config.premium_num,
         travel_matrix=config.travel_matrix,
-        nhpp_parameters=config.get_nhpp_parameters(),
-        passenger_generation_time=config.passenger_generation_time,
-        use_nhpp_package=True
+        nhpp_parameters=config.nhpp_parameters,
+        passenger_generation_time=config.horizon_seconds,
+        use_nhpp_package=False,
+        window_start_minutes=config.window_start_minutes,
+        legacy_passenger_generation=False,
+        beta_per_second=config.training.beta_per_second,
+        behavioral_epsilon=config.passenger_choice.behavioral_epsilon,
+        pricing_config=config.pricing,
+        passenger_choice_config=config.passenger_choice,
     )
-    
-    # 计算状态维度
-    vehicle_dist_dim = env._get_vehicle_distribution_dim()
-    pre_state_dim = (config.n_nodes * config.n_nodes) + (2 * config.n_nodes) + vehicle_dist_dim
-    post_state_dim = vehicle_dist_dim
-    
-    summary_logger.info(f"状态维度: 决策前={pre_state_dim}, 决策后={post_state_dim}")
-    
-    # 创建智能体
-    agent = NeuralADPAgent(
-        post_state_dim=post_state_dim,
-        pre_state_dim=pre_state_dim,
+    return train_agent_in_env(
+        config=config,
         env=env,
-        learning_rate=config.learning_rate,
-        gamma=config.gamma,
-        epsilon_start=config.epsilon_start,
-        epsilon_end=config.epsilon_end,
-        epsilon_decay=config.epsilon_decay,
-        buffer_capacity=config.buffer_capacity,
-        batch_size=config.batch_size,
-        target_update_freq=config.target_update_freq,
-        tau=config.tau
+        method_name="adp_nhpp",
+        output_dir=output_dir,
+        device=device,
+        save_model=save_model,
     )
-    
-    # 创建训练器
-    trainer = Trainer(
-        agent=agent,
-        env=env,
-        num_episodes=config.num_episodes,
-        save_freq=config.save_freq,
-        log_freq=config.log_freq,
-        wandb_project=config.wandb_project,
-        wandb_run_name=f"{'quick' if quick_test else 'full'}_{config.num_episodes}ep_{config.passenger_generation_time/60:.0f}min"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train ADP-NHPP from a JSON instance config.")
+    parser.add_argument("--config", type=str, default="configs/sample_instance.json", help="Instance JSON path.")
+    parser.add_argument("--output-dir", type=str, default="outputs/adp_nhpp", help="Directory for logs and checkpoints.")
+    parser.add_argument("--episodes", type=int, default=None, help="Override training.num_episodes.")
+    parser.add_argument("--horizon", type=float, default=None, help="Override horizon_seconds.")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"], help="Compute device.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--no-save", action="store_true", help="Disable writing .pth checkpoints.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    config = load_instance_config(args.config)
+    train_adp_nhpp(
+        config,
+        output_dir=args.output_dir,
+        episodes=args.episodes,
+        horizon_seconds=args.horizon,
+        device=args.device,
+        seed=args.seed,
+        save_model=not args.no_save,
     )
-    
-    # 开始训练
-    start_time = time.time()
-    trainer.train()
-    training_time = time.time() - start_time
-    
-    summary_logger.info(f"\n真实出租车数据测试完成，总耗时: {training_time:.2f}秒")
-    summary_logger.info(f"平均每回合耗时: {training_time/config.num_episodes:.2f}秒")
-    summary_logger.info(f"训练曲线请查看wandb项目: {config.wandb_project}")
 
-def validate_real_nhpp_generation():
-    """验证真实出租车数据NHPP乘客生成"""
-    summary_logger = logging.getLogger('summary')
-    
-    summary_logger.info("\n" + "="*60)
-    summary_logger.info("验证真实出租车数据NHPP乘客生成")
-    summary_logger.info("λ(t) = a0 + a1·t + a2·t² + a3·t³，t∈[0,7200]秒")
-    summary_logger.info("="*60)
-    
-    # 创建配置
-    config = RealNHPPConfig(quick_test=False)  # 使用完整2小时数据
-    
-    # 创建生成器
-    generator = EfficientNHPPPassengerGenerator(
-        n_nodes=config.n_nodes,
-        passenger_generation_logic_time=7200.0,  # 2小时完整测试
-        nhpp_parameters=config.get_nhpp_parameters(),
-        use_nhpp_package=True
-    )
-    
-    # 生成乘客
-    summary_logger.info("开始生成乘客...")
-    num_passengers = generator.generate_nhpp_passengers_fast()
-    
-    # 分析结果
-    stats = generator.generation_stats
-    expected = stats['expected_total_passengers']
-    actual = stats['actual_total_passengers']
-    gen_time = stats['generation_time']
-    total_lambda_max = stats['total_lambda_max']
-    
-    summary_logger.info(f"\n验证结果:")
-    summary_logger.info(f"  系统总λ_max: {total_lambda_max:.6f} 乘客/秒")
-    summary_logger.info(f"  理论最大乘客数/2小时: {total_lambda_max * 7200:.0f}")
-    summary_logger.info(f"  理论期望乘客数 (2小时): {expected:.1f}")
-    summary_logger.info(f"  实际生成乘客数 (2小时): {actual}")
-    
-    if expected > 0:
-        diff = actual - expected
-        diff_percent = diff / expected * 100
-        summary_logger.info(f"  差异: {diff:+.1f} ({diff_percent:+.2f}%)")
-    
-    summary_logger.info(f"  生成耗时: {gen_time:.2f}秒")
-    summary_logger.info(f"  生成速率: {actual/gen_time:.1f} 乘客/秒")
-    
-    # 验证区域内出行
-    same_od_count = stats['same_origin_destination_count']
-    if same_od_count > 0:
-        summary_logger.info(f"\n区域内出行验证:")
-        summary_logger.info(f"  生成区域内出行乘客: {same_od_count} ({same_od_count/actual*100:.1f}%)")
-        
-        # 验证OD 237->237
-        od_00_count = stats['od_generation_counts'].get((0, 0), 0)
-        lambda_max_00 = config.get_lambda_max_dict().get((0, 0), 0)
-        coeff_00 = config.get_coefficients_dict().get((0, 0))
-        
-        if coeff_00 is not None:
-            a0, a1, a2, a3 = coeff_00
-            summary_logger.info(f"  OD 237->237 (区域0->0):")
-            summary_logger.info(f"    λ(t) = {a0:.2e} + {a1:.2e}·t + {a2:.2e}·t² + {a3:.2e}·t³")
-            summary_logger.info(f"    λ_max: {lambda_max_00:.6f} 乘客/秒")
-            
-            # 计算在t=0和t=7200时的λ值
-            λ0 = a0
-            λ7200 = a0 + a1*7200 + a2*(7200**2) + a3*(7200**3)
-            summary_logger.info(f"    λ(0) = {λ0:.6f}, λ(7200) = {λ7200:.6f}")
-            
-            expected_00 = lambda_max_00 * 7200
-            summary_logger.info(f"    期望乘客数: {expected_00:.0f}")
-            summary_logger.info(f"    实际生成: {od_00_count}名乘客")
-            
-            if expected_00 > 0:
-                diff_00 = od_00_count - expected_00
-                summary_logger.info(f"    差异: {diff_00:+.0f} ({diff_00/expected_00*100:+.1f}%)")
-    
-    # 统计前5个生成最多的OD对
-    od_counts = sorted(stats['od_counts'].items(), key=lambda x: x[1], reverse=True)[:5]
-    summary_logger.info(f"\n生成最多的前5个OD对:")
-    for (i, j), count in od_counts:
-        orig_zone = config.idx_to_zone[i]
-        dest_zone = config.idx_to_zone[j]
-        lambda_max = config.get_lambda_max_dict().get((i, j), 0)
-        coeff = config.get_coefficients_dict().get((i, j))
-        if coeff is not None:
-            a0, a1, a2, a3 = coeff
-            summary_logger.info(f"  OD {orig_zone}->{dest_zone} (索引{i}->{j}):")
-            summary_logger.info(f"    生成{count}名乘客, λ_max={lambda_max:.6f}")
-            summary_logger.info(f"    λ(t) = {a0:.2e} + {a1:.2e}·t + {a2:.2e}·t² + {a3:.2e}·t³")
-    
-    summary_logger.info("="*60)
-
-# ========== 主程序入口 ==========
-
-def main():
-    """主程序 - 完整训练"""
-    # 获取摘要日志器用于控制台输出
-    summary_logger = logging.getLogger('summary')
-    
-    summary_logger.info("\n" + "="*60)
-    summary_logger.info("完整训练模式")
-    summary_logger.info("="*60)
-    
-    # 运行完整训练（2小时，100回合）
-    run_real_nhpp_test(quick_test=False)
-
-def quick_test():
-    """快速测试 - 小规模运行"""
-    # 获取摘要日志器用于控制台输出
-    summary_logger = logging.getLogger('summary')
-    
-    summary_logger.info("\n" + "="*60)
-    summary_logger.info("快速测试模式")
-    summary_logger.info("="*60)
-    
-    # 运行快速测试（10分钟，10回合）
-    run_real_nhpp_test(quick_test=True)
 
 if __name__ == "__main__":
-    # 设置基本日志配置
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-    )
-    
-    # 设置自定义日志系统（仅控制台输出）
-    loggers = LoggerConfig.setup_loggers(level=logging.INFO)
-    
-    # 获取摘要日志器
-    summary_logger = logging.getLogger('summary')
-    
-    summary_logger.info("="*60)
-    summary_logger.info("真实出租车数据网约车调度系统")
-    summary_logger.info("基于按秒计算的λ(t)函数，81个OD对完整参数")
-    summary_logger.info("λ(t) = a0 + a1·t + a2·t² + a3·t³，t∈[0,7200]秒")
-    summary_logger.info("="*60)
-    
-    # 显示模式选择
-    try:
-        print("\n选择操作模式:")
-        print("1 - 验证NHPP乘客生成 (2小时完整验证)")
-        print("2 - 快速测试 (10分钟，10回合)")
-        print("3 - 完整训练 (2小时，100回合)")
-        print("4 - 自定义模式")
-        
-        mode = input("\n请选择模式 (1/2/3/4): ").strip()
-        
-        if mode == "4":
-            print("\n自定义模式配置:")
-            quick_input = input("快速测试模式? (y/n): ").strip().lower()
-            quick_test_mode = quick_input == 'y'
-            
-            if not quick_test_mode:
-                episodes_input = input("训练回合数 (默认100): ").strip()
-                episodes = int(episodes_input) if episodes_input else 100
-                
-                time_input = input("乘客生成时间(秒，默认7200): ").strip()
-                gen_time = float(time_input) if time_input else 7200.0
-                
-                summary_logger.info(f"自定义模式: 快速测试={quick_test_mode}, 回合数={episodes}, 生成时间={gen_time}秒")
-            
-    except EOFError:
-        mode = "1"
-        summary_logger.warning("使用默认模式 1 (验证NHPP生成)")
-    
-    try:
-        if mode == "1":
-            validate_real_nhpp_generation()
-        elif mode == "2":
-            quick_test()
-        elif mode == "3":
-            main()
-        elif mode == "4":
-            quick_test()  # 自定义模式简化处理
-        else:
-            summary_logger.warning(f"未知模式 '{mode}'，使用默认值")
-            validate_real_nhpp_generation()
-    except KeyboardInterrupt:
-        summary_logger.info("\n\n程序被用户中断")
-    except Exception as e:
-        summary_logger.error(f"\n程序运行出错: {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
-        summary_logger.info("\n" + "="*60)
-        summary_logger.info("程序执行完成")
-        summary_logger.info("="*60)
-        
-        # 清理日志系统
-        LoggerConfig.cleanup()       
+    main()

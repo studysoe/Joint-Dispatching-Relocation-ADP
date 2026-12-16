@@ -1,4 +1,13 @@
-*.log
-nhpp_ridehailing_logs/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+outputs/
+logs/
+*.pth
+*.npz
 wandb/
-*.wandb
+.vscode/
+.idea/
+.DS_Store

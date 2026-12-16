@@ -1,0 +1,59 @@
+{
+  "description": "Minimal 3-zone custom dataset template demonstrating the constant_matrix demand interface.",
+  "n_nodes": 3,
+  "zone_ids": ["Zone_A", "Zone_B", "Zone_C"],
+  "horizon_seconds": 1800.0,
+  "window_start_minutes": 1020.0,
+  "fleet": {
+    "express_num": 24,
+    "premium_num": 6
+  },
+  "travel_time_minutes": [
+    [6.0, 12.0, 15.0],
+    [11.0, 7.0, 10.0],
+    [14.0, 9.5, 6.5]
+  ],
+  "demand": {
+    "mode": "constant_matrix",
+    "arrival_rates_per_second": [
+      [0.015, 0.020, 0.010],
+      [0.018, 0.012, 0.016],
+      [0.010, 0.015, 0.012]
+    ]
+  },
+  "pricing": {
+    "express_base_fare": 10.0,
+    "premium_base_fare": 15.0,
+    "express_rate_per_km": 2.4,
+    "premium_rate_per_km": 3.6,
+    "average_speed_kmh": 25.0,
+    "relocation_cost_factor": 0.2
+  },
+  "passenger_choice": {
+    "behavioral_epsilon": 4.0,
+    "log_theta_mean": -1.7,
+    "log_theta_sd": 0.6,
+    "quality_express": 60.0,
+    "quality_premium": 100.0
+  },
+  "training": {
+    "num_episodes": 10,
+    "learning_rate": 0.0003,
+    "beta_per_second": 0.0001675055975583575,
+    "smooth_l1_beta": 500.0,
+    "grad_clip_norm": 1.0,
+    "hidden_dims": [256, 256, 256, 128],
+    "epsilon_start": 1.0,
+    "epsilon_end": 0.01,
+    "epsilon_decay": 0.9995,
+    "buffer_capacity": 50000,
+    "batch_size": 64,
+    "target_update_freq": 100,
+    "tau": 0.005,
+    "save_freq": 5,
+    "log_freq": 1,
+    "shared_vehicle_encoding": true,
+    "gpu_replay": true,
+    "cuda_graphs": true
+  }
+}
