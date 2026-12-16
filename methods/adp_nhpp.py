@@ -142,20 +142,13 @@ class NetworkStats:
 
 @dataclass
 class PreDecisionState:
-    """
-    获取完整的决策前状态向量 S_t
-    
-    注意：这个向量是给智能体作为观察输入的，包含[决策类型, 乘客信息S_t^1, 
-        车辆完成信息S_t^3, 车辆分布S_t^2]。
-    神经网络 V_θ 不应该直接使用这个向量，V_θ只接收决策后状态 S_t^a。
-    
-    智能体使用 S_t 来计算 Q(S_t, a) = R_inst(S_t, a) + V_θ(S_t^a)
-    
-    Args:
-        network: 网络对象，用于获取车辆分布
-        
-    Returns:
-        决策前状态向量 S_t
+    """Event-specific pre-decision state record.
+
+    `get_state_vector()` packs the flat [S_m^1 (passenger request), S_m^5 (vehicle
+    completion), S_m^2 (vehicle counts)] observation vector. The remaining
+    operational horizon S_m^3, in-transit remaining travel times S_m^4, and
+    sampled candidate durations are tracked directly by the environment and
+    incorporated into each post-decision state S_m^a fed to V_psi.
     """
     state_type: DecisionType     # 决策类型
     passenger_info: Optional[Tuple[int, int]] = None  # 乘客信息：(起点, 终点)，仅用于派单决策
@@ -163,11 +156,11 @@ class PreDecisionState:
     passenger_travel_time_seconds: Optional[float] = None  # 当前订单的已知载客用时
     
     def get_state_vector(self, network) -> np.ndarray:
-        """获取决策前状态向量 S_t，完全按照论文4.1节编码"""
+        """Pack flat observation components [S_m^1, S_m^5, S_m^2]."""
         n_nodes = network.n_nodes
         vector = []
         
-        # 1. 乘客信息 S_t^1（论文4.1节(i)）
+        # 1. Passenger request indicator S_m^1
         if self.passenger_info:
             origin, destination = self.passenger_info
             od_vector = np.zeros(n_nodes * n_nodes)
@@ -177,10 +170,9 @@ class PreDecisionState:
         else:
             vector.extend([0] * (n_nodes * n_nodes))
         
-        # 2. 车辆完成信息 S_t^3（论文4.1节(iii)）
+        # 2. Vehicle completion indicator S_m^5 (length 2*|I|)
         if self.vehicle_completion_info:
             zone, vehicle_type = self.vehicle_completion_info
-            # 按照论文：长度为2*|I|的向量
             completion_vector = np.zeros(2 * n_nodes)
             if vehicle_type == "E":
                 completion_vector[zone] = 1.0  # Express部分
@@ -190,7 +182,7 @@ class PreDecisionState:
         else:
             vector.extend([0] * (2 * n_nodes))
         
-        # 3. 车辆分布向量 S_t^2（论文4.1节(ii)）
+        # 3. Vehicle distribution vector S_m^2
         vehicle_dist_vector = network.get_vehicle_distribution_vector()
         vector.extend(vehicle_dist_vector)
         

@@ -2,9 +2,9 @@
 
 Core implementation for:
 
-**Approximate Dynamic Programming for Joint Dispatching and Relocation in Heterogeneous Ride-Hailing Systems**
+**Approximate Dynamic Programming for Joint Dispatching and Relocation in Heterogeneous Autonomous Ride-Hailing Systems**
 
-This repository provides clean, self-contained implementations of the three core methods studied in the paper, driven by a unified JSON data/configuration interface so that researchers can directly plug in their own network and demand datasets:
+This repository provides clean, self-contained implementations of the three core methods studied in the paper (`ADP-NHPP`, `ADP-HPP`, and `FA-HPP`), driven by a unified JSON data/configuration interface so that researchers can directly plug in their own network and demand datasets. Note that this release contains the core method implementations and example configurations only (not the full out-of-sample November evaluation or sensitivity-sweep scripts used to generate Tables 6--7):
 
 - **`ADP-NHPP`** (`methods/adp_nhpp.py`): Proposed unified post-decision-state Approximate Dynamic Programming under a Non-Homogeneous Poisson Process (NHPP) demand model, continuous-time exponential discounting, bounded-rationality passenger choice, in-transit remaining travel-time encoding, Smooth L1 loss, and Adam with gradient-norm clipping.
 - **`ADP-HPP`** (`methods/adp_hpp.py`): Homogeneous Poisson Process (HPP) ADP benchmark sharing the exact same SMDP environment, value network, and training procedure with matched constant arrival rates.

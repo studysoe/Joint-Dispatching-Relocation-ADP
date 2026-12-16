@@ -237,6 +237,12 @@ def load_instance_config(path: str | Path) -> InstanceConfig:
         gpu_replay=bool(raw_train.get("gpu_replay", True)),
         cuda_graphs=bool(raw_train.get("cuda_graphs", True)),
     )
+    if training.batch_size < 1:
+        raise ValueError(f"training.batch_size must be >= 1, got {training.batch_size}.")
+    if training.buffer_capacity < training.batch_size:
+        raise ValueError(
+            f"training.buffer_capacity ({training.buffer_capacity}) must be >= training.batch_size ({training.batch_size})."
+        )
 
     return InstanceConfig(
         n_nodes=n_nodes,
